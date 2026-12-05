@@ -34,6 +34,7 @@ final class SuiteState {
     private final Display display;
     private JSONObject state, results;
     private boolean readable = true;
+    private boolean haDiscoveryKnown;
 
     SuiteState(Persistence persistence, Display display) {
         this.persistence = persistence;
@@ -49,6 +50,7 @@ final class SuiteState {
                     .put("settings", new JSONObject()).put("fixed", new JSONObject()).put("presets", new JSONObject())
                     : document.getJSONObject("state");
             results = SuiteProtocol.object(document, "results");
+            haDiscoveryKnown = document.optBoolean("ha_discovery_known") || discoveryEnabled(state);
         } catch (JSONException | IllegalStateException | StackOverflowError invalid) {
             readable = false;
             state = new JSONObject();
@@ -58,6 +60,7 @@ final class SuiteState {
 
     JSONObject state() { return state; }
     boolean readable() { return readable; }
+    boolean haDiscoveryKnown() { return haDiscoveryKnown; }
     long revision() { return state.optLong("revision", 0); }
 
     SuiteProtocol.Reply receive(SuiteProtocol.Command command, boolean retained, boolean tls, long now,
@@ -278,11 +281,18 @@ final class SuiteState {
     }
 
     private boolean commit(JSONObject candidate, JSONObject ledger) throws JSONException {
-        JSONObject document = new JSONObject().put("state", candidate).put("results", ledger);
+        boolean discoveryKnown = haDiscoveryKnown || discoveryEnabled(candidate);
+        JSONObject document = new JSONObject().put("state", candidate).put("results", ledger)
+                .put("ha_discovery_known", discoveryKnown);
         if (!persistence.save(document.toString())) return false;
         state = candidate;
         results = ledger;
+        haDiscoveryKnown = discoveryKnown;
         return true;
+    }
+
+    private static boolean discoveryEnabled(JSONObject candidate) {
+        return SuiteProtocol.object(candidate, "settings").optBoolean(HaDiscovery.SETTING);
     }
 
     private SuiteProtocol.Reply reject(SuiteProtocol.Command command, String reason) {

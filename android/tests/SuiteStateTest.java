@@ -18,6 +18,7 @@ public final class SuiteStateTest {
     transactionAndConflicts(args[0]);
     fixedAndPresets();
     transientPrivacyAndRecovery();
+    discoveryRemovalSurvivesRestart();
     requestSemantics();
     System.out.println("MQTT v2 state, request replay, expiry, conflicts and transient privacy checks passed");
   }
@@ -102,6 +103,19 @@ public final class SuiteStateTest {
         "successful transient repeat returns saved result without re-render");
     check(!persistence.document.contains("transient confidential content") && restarted.revision() == 0,
         "private content and transient state excluded from persistence");
+  }
+
+  private static void discoveryRemovalSurvivesRestart() throws Exception {
+    Memory persistence = new Memory();
+    SuiteState suite = new SuiteState(persistence, VALIDATE);
+    check(!suite.haDiscoveryKnown(), "new installs have not published discovery");
+    check("applied".equals(send(suite, "ha-1", "phone", "settings.patch", 0,
+        "{\"ha_discovery\":true}", NOW).status) && suite.haDiscoveryKnown(), "enable discovery and persist its use");
+    check("applied".equals(send(suite, "ha-2", "phone", "settings.patch", 1,
+        "{\"ha_discovery\":false}", NOW).status), "disable discovery");
+    SuiteState restarted = new SuiteState(persistence, VALIDATE);
+    check(restarted.haDiscoveryKnown() && !restarted.state().getJSONObject("settings").getBoolean("ha_discovery"),
+        "reconnect knows to clear former discovery even if it went offline before publishing removal");
   }
 
   private static void requestSemantics() throws Exception {

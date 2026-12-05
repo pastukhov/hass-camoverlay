@@ -74,6 +74,7 @@ public class ControlService extends Service {
     private boolean brokerTls;
     private String suiteDevice, suiteBaseTopic, suiteAvailabilityTopic;
     private boolean publishSuiteState, publishSuiteCapabilities;
+    private String publishedHaConfig;
     private NoticeController notices;
     private HlsOrigin hlsOrigin;
     private OverlayService renderer;
@@ -381,8 +382,10 @@ public class ControlService extends Service {
             suiteAnnouncedEpoch = connection;
             publishSuiteState = suiteState.readable();
             publishSuiteCapabilities = true;
+            publishedHaConfig = null;
         }
         MqttClient client = mqtt;
+        boolean discoveryPending = false;
         if (client != null && client.hasV2Subscription()) {
             if (publishSuiteState && suiteState.readable()) {
                 publishSuiteState = !client.publishQos1(suiteBaseTopic + "state", suiteState.state().toString(), true);
@@ -391,11 +394,29 @@ public class ControlService extends Service {
                 String values = capabilities();
                 if (values != null) publishSuiteCapabilities = !client.publishQos1(suiteBaseTopic + "capabilities", values, true);
             }
+            discoveryPending = !publishHaConfig(client);
         }
         long expiry = suiteState.nextExpiry();
         // Recheck wall-clock corrections and retry a publication deferred by transport backpressure.
         long delay = Math.min(60_000L, Math.max(1000L, expiry - now));
-        scheduleSuite(publishSuiteState || publishSuiteCapabilities ? Math.min(3000L, delay) : delay);
+        scheduleSuite(publishSuiteState || publishSuiteCapabilities || discoveryPending ? Math.min(3000L, delay) : delay);
+    }
+
+    private boolean publishHaConfig(MqttClient client) {
+        if (!suiteState.haDiscoveryKnown()) return true;
+        JSONObject settings = SuiteProtocol.object(suiteState.state(), "settings");
+        try {
+            String payload = settings.optBoolean(HaDiscovery.SETTING)
+                    ? HaDiscovery.payload(suiteDevice, settings.optString("device_name", "CamOverlay " + suiteDevice),
+                            firmwareVersion(), suiteBaseTopic, suiteAvailabilityTopic)
+                    : "";
+            if (payload.equals(publishedHaConfig)) return true;
+            if (!client.publishQos1(HaDiscovery.topic(suiteDevice), payload, true)) return false;
+            publishedHaConfig = payload;
+            return true;
+        } catch (JSONException unavailable) {
+            return false;
+        }
     }
 
     private void scheduleSuite(long delay) {
@@ -412,22 +433,29 @@ public class ControlService extends Service {
         } catch (JSONException ignored) { }
     }
 
+    private String firmwareVersion() {
+        try {
+            return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (android.content.pm.PackageManager.NameNotFoundException unavailable) {
+            return "unknown";
+        }
+    }
+
     private String capabilities() {
         try {
-            String version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
             Point dimensions = new Point();
             WindowManager manager = (WindowManager) getSystemService(WINDOW_SERVICE);
             if (manager != null) manager.getDefaultDisplay().getRealSize(dimensions);
             JSONArray actions = new JSONArray();
             for (String action : SuiteProtocol.ACTIONS) actions.put(action);
             return new JSONObject().put("v", SuiteProtocol.VERSION).put("device_id", suiteDevice)
-                    .put("firmware", version).put("android_sdk", Build.VERSION.SDK_INT)
+                    .put("firmware", firmwareVersion()).put("android_sdk", Build.VERSION.SDK_INT)
                     .put("schemas", new JSONArray().put(1).put(2)).put("actions", actions)
                     .put("availability_topic", suiteAvailabilityTopic).put("mqtt_tls", brokerTls)
                     .put("media_formats", new JSONArray().put("image/jpeg").put("image/png").put("image/webp")
                             .put("image/mdi").put("hls_intercom_v1"))
                     .put("features", new JSONObject().put("private_notices", brokerTls).put("pairing_qr", true)
-                            .put("broker_migration", false).put("general_video", false).put("ha_discovery", false))
+                            .put("broker_migration", false).put("general_video", false).put("ha_discovery", true))
                     .put("display", new JSONObject().put("width", dimensions.x).put("height", dimensions.y)).toString();
         } catch (Exception unavailable) {
             return null;
