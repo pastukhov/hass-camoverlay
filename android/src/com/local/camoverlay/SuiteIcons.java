@@ -1,47 +1,50 @@
 package com.local.camoverlay;
 
 import android.content.Context;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
 import android.graphics.Paint;
-import android.graphics.PorterDuff;
-import android.graphics.PorterDuffColorFilter;
 import android.graphics.Rect;
+import android.graphics.Typeface;
 import android.view.View;
 import android.widget.LinearLayout;
 
 import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStreamReader;
-import java.util.HashMap;
-import java.util.Map;
+import java.util.ArrayList;
+import java.util.Arrays;
 
-/** Rasterized MDI symbols shared across all layouts and supported Android versions. */
+/** The bundled MDI font and name table are loaded at first use. */
 final class SuiteIcons {
-  private static final int COLUMNS = 12;
-  private static final int CELL = 80;
+  private static final int MAX_NAMES = 15_000;
+  private static final int MAX_LINE = 70;
   private final Context context;
-  private Bitmap atlas;
-  private Map<String, Integer> indices;
+  private boolean loaded;
+  private String[] names;
+  private int[] codepoints;
+  private Typeface font;
 
   SuiteIcons(Context context) { this.context = context; }
 
   View view(String name, int size, int tint) {
     if (name.isEmpty()) return null;
     if (name.startsWith("mdi:") || name.startsWith("mdi-")) name = name.substring(4);
-    if (indices == null) load();
-    Integer index = indices.get(name);
-    if (atlas == null || index == null) return null;
-    int x = index % COLUMNS * CELL;
-    int y = index / COLUMNS * CELL;
-    Rect source = new Rect(x, y, x + CELL, y + CELL);
-    Rect destination = new Rect(0, 0, size, size);
-    Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG);
-    paint.setColorFilter(new PorterDuffColorFilter(tint, PorterDuff.Mode.SRC_IN));
+    if (!loaded) load();
+    if (font == null) return null;
+    int index = Arrays.binarySearch(names, name);
+    if (index < 0) return null;
+    String glyph = new String(Character.toChars(codepoints[index]));
+    Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    paint.setTypeface(font);
+    paint.setTextSize(size);
+    paint.setColor(tint);
+    Rect bounds = new Rect();
+    paint.getTextBounds(glyph, 0, glyph.length(), bounds);
+    float x = (size - bounds.width()) / 2f - bounds.left;
+    float baseline = (size - bounds.height()) / 2f - bounds.top;
     View icon = new View(context) {
       @Override protected void onDraw(Canvas canvas) {
-        canvas.drawBitmap(atlas, source, destination, paint);
+        canvas.drawText(glyph, x, baseline, paint);
       }
     };
     icon.setLayoutParams(new LinearLayout.LayoutParams(size, size));
@@ -49,15 +52,29 @@ final class SuiteIcons {
   }
 
   private void load() {
-    indices = new HashMap<>();
-    try (BufferedReader names = new BufferedReader(
-        new InputStreamReader(context.getAssets().open("mdi-icons.txt"), "US-ASCII"))) {
-      String name;
-      while ((name = names.readLine()) != null) indices.put(name, indices.size());
-      int id = context.getResources().getIdentifier("mdi_overlay_icons", "drawable", context.getPackageName());
-      if (id != 0) atlas = BitmapFactory.decodeResource(context.getResources(), id);
+    loaded = true;
+    try (BufferedReader table = new BufferedReader(
+        new InputStreamReader(context.getAssets().open("mdi-icons.tsv"), "US-ASCII"))) {
+      ArrayList<String> index = new ArrayList<>();
+      int[] glyphs = new int[MAX_NAMES];
+      String line;
+      while ((line = table.readLine()) != null) {
+        int split = line.indexOf('\t');
+        int count = index.size();
+        if (count == MAX_NAMES || line.length() > MAX_LINE || split <= 0) return;
+        String name = line.substring(0, split);
+        int glyph = Integer.parseInt(line.substring(split + 1), 16);
+        if (!Character.isValidCodePoint(glyph)
+            || (count > 0 && index.get(count - 1).compareTo(name) >= 0)) return;
+        index.add(name);
+        glyphs[count] = glyph;
+      }
+      names = index.toArray(new String[index.size()]);
+      codepoints = Arrays.copyOf(glyphs, names.length);
+      font = Typeface.createFromAsset(context.getAssets(), "mdi-overlay.ttf");
     } catch (IOException | RuntimeException | OutOfMemoryError unavailable) {
-      indices.clear();
+      names = null;
+      codepoints = null;
     }
   }
 }

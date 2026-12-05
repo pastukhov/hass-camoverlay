@@ -19,7 +19,8 @@ licenses or are distributed under the Apache 2.0 license.
 # Code: MIT (https://opensource.org/licenses/MIT)
 The MIT license applies to all non-font and non-icon files.
 
-This application rasterizes the listed non-brand glyphs from the 7.4.47 webfont into an atlas.
+CamOverlay subsets the 7.4.47 Material Design Icons webfont to include only
+non-brand glyphs and packages a lookup table based on the upstream SVG metadata.
 
 
                                  Apache License

@@ -23,7 +23,9 @@ Use the [MQTT v2 protocol](../docs/protocol/README.md) to change the clock, dimm
 
 v2 cards accept inline JPEG or HTTPS JPEG, PNG and WebP via exact origins configured under `media.image_origins`. HTTPS images rely on Android's system trust, allow no redirects, and use compressed and decoded size caps. The linked text remains visible if loading fails. Arbitrary v2 stream URLs are currently reported as unsupported. The trusted v1 intercom HLS route is available as before.
 
-The TV recognizes the [bundled MDI names](assets/mdi-icons.txt) without a prefix, with `mdi:` or with `mdi-`. The atlas rasterizes 153 non-brand symbols from [Pictogrammers Material Design Icons Webfont](https://pictogrammers.com/docs/library/mdi/getting-started/webfont/) 7.4.47. The [upstream license and attribution](assets/licenses/material-design-icons.txt) accompany the packaged atlas.
+The TV recognizes [bundled MDI names and aliases](assets/mdi-icons.tsv) as plain names or with a `mdi:` or `mdi-` prefix. The bundled font contains all 7,205 non-brand symbols from [Pictogrammers Material Design Icons](https://pictogrammers.com/library/mdi/) 7.4.47. The [license and attribution](assets/licenses/material-design-icons.txt) are included in the APK.
+
+To regenerate the font and lookup table, use [refresh-mdi.py](refresh-mdi.py) with `fonttools==4.61.1` and the pinned [font package](https://registry.npmjs.org/@mdi/font/-/font-7.4.47.tgz) and [SVG metadata package](https://registry.npmjs.org/@mdi/svg/-/svg-7.4.47.tgz). The script checks both package digests and verifies that the output font contains exactly the mapped glyphs.
 
 ## MQTT notices
 
