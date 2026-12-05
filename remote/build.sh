@@ -38,10 +38,14 @@ mapfile -d '' -t sources < <(find "$app_dir/src" -name '*.java' -print0 | LC_ALL
 "$build_tools/aapt2" compile --dir "$app_dir/res" -o "$tmp/resources.zip"
 "$build_tools/aapt2" link -I "$android_jar" --manifest "$app_dir/AndroidManifest.xml" \
   -A "$app_dir/assets" -o "$tmp/base.apk" "$tmp/resources.zip"
+paho_network_provider=META-INF/services/org.eclipse.paho.client.mqttv3.spi.NetworkModuleFactory
 (
   cd "$tmp"
-  unzip -qq "$remote_paho" 'org/eclipse/paho/client/mqttv3/internal/nls/*.properties'
-  "$build_tools/aapt" add base.apk classes*.dex org/eclipse/paho/client/mqttv3/internal/nls/*.properties >/dev/null
+  # D8 keeps the classes; Android ServiceLoader reads the provider list from the APK.
+  unzip -qq "$remote_paho" "$paho_network_provider" 'org/eclipse/paho/client/mqttv3/internal/nls/*.properties' \
+    'org/eclipse/paho/client/mqttv3/logging/*.properties'
+  "$build_tools/aapt" add base.apk classes*.dex "$paho_network_provider" \
+    org/eclipse/paho/client/mqttv3/{internal/nls,logging}/*.properties >/dev/null
 )
 "$build_tools/zipalign" -f 4 "$tmp/base.apk" "$tmp/aligned.apk"
 signing=(--ks "$CAMOVERLAY_REMOTE_KEYSTORE" --ks-key-alias "$key_alias" --ks-pass env:CAMOVERLAY_REMOTE_KS_PASS)
@@ -53,6 +57,10 @@ export CAMOVERLAY_REMOTE_KS_PASS
 "$build_tools/apksigner" sign "${signing[@]}" --out "$tmp/signed.apk" "$tmp/aligned.apk"
 "$build_tools/apksigner" verify --print-certs "$tmp/signed.apk"
 "$build_tools/zipalign" -c 4 "$tmp/signed.apk"
+if ! unzip -p "$tmp/signed.apk" "$paho_network_provider" | cmp -s - "$tmp/$paho_network_provider"; then
+  echo 'The signed APK is missing the complete Paho network provider list.' >&2
+  exit 1
+fi
 badging=$("$build_tools/aapt" dump badging "$tmp/signed.apk")
 for expected in "package: name='com.local.camoverlay.remote' " "sdkVersion:'26'" "targetSdkVersion:'34'"; do
   if ! grep -Fq "$expected" <<<"$badging"; then
