@@ -33,8 +33,12 @@ import org.json.JSONTokener;
 
 import java.net.URI;
 import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 /**
  * Always-on foreground service. Connects to MQTT, listens for commands on
@@ -59,6 +63,17 @@ public class ControlService extends Service {
     private final CommandQueue commands = new CommandQueue(8, main::post);
     private final ThreadPoolExecutor outgoing = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(32), new ThreadPoolExecutor.DiscardPolicy());
+    private final ThreadPoolExecutor suiteWorker = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(8), new ThreadPoolExecutor.AbortPolicy());
+    private SuiteStorage suiteStorage;
+    private SuiteState suiteState;
+    private volatile JSONObject suiteSnapshot;
+    private volatile long suiteRevision;
+    private volatile long mqttGeneration, suiteConnectionEpoch;
+    private long suiteAnnouncedEpoch;
+    private boolean brokerTls;
+    private String suiteDevice, suiteBaseTopic, suiteAvailabilityTopic;
+    private boolean publishSuiteState, publishSuiteCapabilities;
     private NoticeController notices;
     private HlsOrigin hlsOrigin;
     private OverlayService renderer;
@@ -75,6 +90,8 @@ public class ControlService extends Service {
             if (destroyed) return;
             renderer = ((OverlayService.LocalBinder) binder).service();
             notices.setOverlay(renderer.notices());
+            applySuite(suiteSnapshot);
+            renderer.suite().mqttChanged(MQTT_CONNECTED);
             connectMqtt();
         }
 
@@ -87,7 +104,7 @@ public class ControlService extends Service {
     private final BroadcastReceiver screenChanges = new BroadcastReceiver() {
         @Override public void onReceive(Context context, Intent intent) {
             if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) screenOff();
-            else if (OverlayService.screenOn(ControlService.this)) addKeepAliveWindow();
+            else if (OverlayService.screenOn(ControlService.this)) screenOn();
         }
     };
 
@@ -96,7 +113,7 @@ public class ControlService extends Service {
         @Override public void onDisplayRemoved(int id) { }
         @Override public void onDisplayChanged(int id) {
             if (id != Display.DEFAULT_DISPLAY) return;
-            if (OverlayService.screenOn(ControlService.this)) addKeepAliveWindow();
+            if (OverlayService.screenOn(ControlService.this)) screenOn();
             else screenOff();
         }
     };
@@ -106,6 +123,14 @@ public class ControlService extends Service {
         super.onCreate();
         prefs = new Prefs(this);
         notices = new NoticeController(main, this::publishNoticeStatus);
+        suiteDevice = prefs.device();
+        suiteBaseTopic = prefs.v2Topic();
+        suiteAvailabilityTopic = prefs.availTopic();
+        brokerTls = prefs.tls();
+        if (SuiteProtocol.identifier(suiteDevice)) {
+            suiteStorage = new SuiteStorage(this, suiteDevice);
+            submitSuite(this::initializeSuite);
+        }
         startForegroundNotice();
         IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
         filter.addAction(Intent.ACTION_SCREEN_ON);
@@ -188,8 +213,14 @@ public class ControlService extends Service {
         return START_STICKY;
     }
 
+    private void screenOn() {
+        addKeepAliveWindow();
+        if (renderer != null) renderer.suite().screenChanged(true);
+    }
+
     private void screenOff() {
         screenGeneration++;
+        if (renderer != null) renderer.suite().screenChanged(false);
         notices.close();
         removeKeepAliveWindow();
         if (renderer != null && renderer.stopCamera()) publishState("idle");
@@ -204,16 +235,22 @@ public class ControlService extends Service {
         }
         final String topic = prefs.cmdTopic();
         final String originTopic = prefs.hlsOriginTopic();
+        final String suiteTopic = suiteStorage == null ? null : suiteBaseTopic + "command";
         hlsOrigin = new HlsOrigin(prefs.host());
         String clientId = "camoverlay-" + prefs.device() + "-" + (System.currentTimeMillis() % 100000);
         mqtt = new MqttClient(
                 prefs.host(), prefs.port(), clientId, prefs.user(), prefs.pass(),
-                topic, originTopic, prefs.availTopic(), "offline",
+                topic, originTopic, suiteAvailabilityTopic, "offline", suiteTopic, brokerTls, prefs.caPem(),
                 new MqttClient.Listener() {
                     public void onConnected() {
                         if (destroyed) return;
                         MQTT_CONNECTED = true;
                         LAST_ERROR = "-";
+                        main.post(() -> updateSuiteConnectivity(true));
+                        if (suiteTopic != null) {
+                            suiteConnectionEpoch++;
+                            if (!submitSuite(() -> refreshSuite(System.currentTimeMillis()))) scheduleSuite(1000L);
+                        }
                     }
                     public void onMessage(String receivedTopic, String payload, boolean retained) {
                         if (destroyed) return;
@@ -222,16 +259,179 @@ public class ControlService extends Service {
                             if (hlsOrigin.update(payload)) revalidateVideo();
                         } else if (topic.equals(receivedTopic)) {
                             handleCommand(payload, retained, hlsOrigin.current());
+                        } else if (receivedTopic.equals(suiteTopic)) {
+                            handleSuiteCommand(payload, retained);
                         }
                     }
                     public void onDisconnected(String reason) {
                         if (destroyed) return;
                         MQTT_CONNECTED = false;
+                        mqttGeneration++;
+                        main.post(() -> updateSuiteConnectivity(false));
                         if (hlsOrigin.reset()) revalidateVideo();
                         LAST_ERROR = reason;
                     }
                 });
         mqtt.start();
+    }
+
+    private final Runnable sweepSuite = () -> {
+        if (!destroyed && !submitSuite(() -> refreshSuite(System.currentTimeMillis()))) {
+            scheduleSuite(1000L);
+        }
+    };
+
+    private void initializeSuite() {
+        suiteState = new SuiteState(suiteStorage, new SuiteState.Display() {
+            @Override public String validateSettings(JSONObject settings) { return OverlayStyle.validateSettings(settings); }
+            @Override public String validateFixed(JSONObject item) { return OverlayStyle.validateFixed(item); }
+        });
+        if (suiteState.readable()) {
+            suiteState.sweep(System.currentTimeMillis());
+            updateSuiteSnapshot();
+        }
+        refreshSuite(System.currentTimeMillis());
+    }
+
+    private void handleSuiteCommand(String payload, boolean retained) {
+        SuiteProtocol.Command command = SuiteProtocol.Command.parse(payload);
+        if (command == null || destroyed) return;
+        long connection = mqttGeneration;
+        long screen = screenGeneration;
+        if (!submitSuite(() -> {
+            if (suiteState == null || destroyed || mqttGeneration != connection) return;
+            long now = System.currentTimeMillis();
+            if (suiteState.sweep(now)) updateSuiteSnapshot();
+            long previous = suiteState.revision();
+            SuiteProtocol.Reply reply = suiteState.receive(command, retained, brokerTls, now,
+                    (action, data, expiresAt) -> dispatchSuite(action, data, expiresAt, screen, connection));
+            if (previous != suiteState.revision()) updateSuiteSnapshot();
+            if ("state.get".equals(command.action) && "applied".equals(reply.status)) publishSuiteState = true;
+            refreshSuite(System.currentTimeMillis());
+            publishSuiteReply(command, reply, connection);
+        })) {
+            MqttClient client = mqtt;
+            if (client != null) outgoing.execute(() -> publishSuiteReply(command,
+                    new SuiteProtocol.Reply(command.action, "rejected", suiteRevision, "queue_full"), connection));
+        }
+    }
+
+    private String dispatchSuite(String action, JSONObject data, long expiresAt, long screen, long connection) {
+        // This transport-only flag must not enter the display schema or persisted state.
+        data.remove("private");
+        FutureTask<String> render = new FutureTask<>(() -> {
+            if (destroyed || renderer == null) return "renderer_unavailable";
+            if (!MQTT_CONNECTED || connection != mqttGeneration) return "disconnected";
+            if (System.currentTimeMillis() >= expiresAt) return "expired";
+            if (screen != screenGeneration && ("notice.upsert".equals(action) || "preview.show".equals(action))) {
+                return "screen_off";
+            }
+            return renderer.suite().dispatch(action, data, expiresAt);
+        });
+        if (!main.post(render)) return "renderer_unavailable";
+        try {
+            return render.get(2500L, TimeUnit.MILLISECONDS);
+        } catch (InterruptedException stopped) {
+            Thread.currentThread().interrupt();
+            return "interrupted";
+        } catch (ExecutionException unavailable) {
+            return "renderer_unavailable";
+        } catch (TimeoutException blocked) {
+            return "renderer_busy";
+        } finally {
+            render.cancel(false);
+            main.removeCallbacks(render);
+        }
+    }
+
+    private boolean submitSuite(Runnable task) {
+        try {
+            suiteWorker.execute(task);
+            return true;
+        } catch (RejectedExecutionException full) {
+            return false;
+        }
+    }
+
+    private void updateSuiteSnapshot() {
+        JSONObject snapshot = suiteState.state();
+        suiteSnapshot = snapshot;
+        suiteRevision = suiteState.revision();
+        publishSuiteState = true;
+        main.post(() -> applySuite(snapshot));
+    }
+
+    private void applySuite(JSONObject snapshot) {
+        if (destroyed || renderer == null || snapshot == null || snapshot != suiteSnapshot) return;
+        SuiteRenderer suite = renderer.suite();
+        suite.apply(SuiteProtocol.object(snapshot, "settings"), SuiteProtocol.object(snapshot, "fixed"));
+        if (!suite.notificationsEnabled()) notices.close();
+        if (!suite.overlayEnabled() && renderer.stopCamera()) publishState("idle");
+    }
+
+    private void updateSuiteConnectivity(boolean connected) {
+        if (!destroyed && renderer != null) renderer.suite().mqttChanged(connected);
+    }
+
+    private void refreshSuite(long now) {
+        if (suiteState == null || destroyed) return;
+        if (suiteState.sweep(now)) updateSuiteSnapshot();
+        long connection = suiteConnectionEpoch;
+        if (suiteAnnouncedEpoch != connection) {
+            suiteAnnouncedEpoch = connection;
+            publishSuiteState = suiteState.readable();
+            publishSuiteCapabilities = true;
+        }
+        MqttClient client = mqtt;
+        if (client != null && client.hasV2Subscription()) {
+            if (publishSuiteState && suiteState.readable()) {
+                publishSuiteState = !client.publishQos1(suiteBaseTopic + "state", suiteState.state().toString(), true);
+            }
+            if (publishSuiteCapabilities) {
+                String values = capabilities();
+                if (values != null) publishSuiteCapabilities = !client.publishQos1(suiteBaseTopic + "capabilities", values, true);
+            }
+        }
+        long expiry = suiteState.nextExpiry();
+        // Recheck wall-clock corrections and retry a publication deferred by transport backpressure.
+        long delay = Math.min(60_000L, Math.max(1000L, expiry - now));
+        scheduleSuite(publishSuiteState || publishSuiteCapabilities ? Math.min(3000L, delay) : delay);
+    }
+
+    private void scheduleSuite(long delay) {
+        main.removeCallbacks(sweepSuite);
+        if (!destroyed) main.postDelayed(sweepSuite, delay);
+    }
+
+    private void publishSuiteReply(SuiteProtocol.Command command, SuiteProtocol.Reply reply, long connection) {
+        MqttClient client = mqtt;
+        if (destroyed || client == null || connection != mqttGeneration || !client.hasV2Subscription()) return;
+        try {
+            client.publishQos1(suiteBaseTopic + "reply/" + command.clientId,
+                    reply.json(command.requestId).toString(), false);
+        } catch (JSONException ignored) { }
+    }
+
+    private String capabilities() {
+        try {
+            String version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            Point dimensions = new Point();
+            WindowManager manager = (WindowManager) getSystemService(WINDOW_SERVICE);
+            if (manager != null) manager.getDefaultDisplay().getRealSize(dimensions);
+            JSONArray actions = new JSONArray();
+            for (String action : SuiteProtocol.ACTIONS) actions.put(action);
+            return new JSONObject().put("v", SuiteProtocol.VERSION).put("device_id", suiteDevice)
+                    .put("firmware", version).put("android_sdk", Build.VERSION.SDK_INT)
+                    .put("schemas", new JSONArray().put(1).put(2)).put("actions", actions)
+                    .put("availability_topic", suiteAvailabilityTopic).put("mqtt_tls", brokerTls)
+                    .put("media_formats", new JSONArray().put("image/jpeg").put("image/png").put("image/webp")
+                            .put("image/mdi").put("hls_intercom_v1"))
+                    .put("features", new JSONObject().put("private_notices", brokerTls).put("pairing_qr", true)
+                            .put("broker_migration", false).put("general_video", false).put("ha_discovery", false))
+                    .put("display", new JSONObject().put("width", dimensions.x).put("height", dimensions.y)).toString();
+        } catch (Exception unavailable) {
+            return null;
+        }
     }
 
     private void revalidateVideo() {
@@ -440,6 +640,9 @@ public class ControlService extends Service {
         mqtt = null;
         if (client != null) client.stop(); // Loss of the socket publishes the broker's Last-Will.
         outgoing.shutdownNow();
+        suiteWorker.getQueue().clear();
+        if (suiteStorage != null) submitSuite(suiteStorage::close);
+        suiteWorker.shutdown();
         super.onDestroy();
     }
 

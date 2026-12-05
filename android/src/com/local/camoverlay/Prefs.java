@@ -16,6 +16,8 @@ public class Prefs {
     public static final String K_DEVICE = "device_id";
     public static final String K_URL = "stream_url";
     public static final String K_AUTOSTART = "autostart";
+    public static final String K_TLS = "broker_tls";
+    public static final String K_CA_PEM = "broker_ca_pem";
 
     public static final int DEF_PORT = 1883;
 
@@ -35,6 +37,8 @@ public class Prefs {
     public int port()      { return sp.getInt(K_PORT, DEF_PORT); }
     public String user()   { return sp.getString(K_USER, ""); }
     public String pass()   { return sp.getString(K_PASS, ""); }
+    public boolean tls()    { return sp.getBoolean(K_TLS, false); }
+    public String caPem()  { return sp.getString(K_CA_PEM, ""); }
     public String url()    { return sp.getString(K_URL, ""); }
     public boolean autostart() { return sp.getBoolean(K_AUTOSTART, true); }
 
@@ -43,6 +47,7 @@ public class Prefs {
     }
 
     public String baseTopic()  { return "camoverlay/" + device(); }
+    public String v2Topic()    { return baseTopic() + "/v2/"; }
     public String cmdTopic()   { return baseTopic() + "/cmd"; }
     public String hlsOriginTopic() { return baseTopic() + "/hls_origin"; }
     public String availTopic() { return baseTopic() + "/availability"; }
@@ -51,6 +56,11 @@ public class Prefs {
 
     public void save(String host, int port, String user, String pass,
                      String device, String url, boolean autostart) {
+        save(host, port, user, pass, device, url, autostart, tls(), caPem());
+    }
+
+    public void save(String host, int port, String user, String pass,
+                     String device, String url, boolean autostart, boolean tls, String caPem) {
         SharedPreferences.Editor e = sp.edit();
         e.putString(K_HOST, host);
         e.putInt(K_PORT, port);
@@ -59,6 +69,8 @@ public class Prefs {
         e.putString(K_DEVICE, device);
         e.putString(K_URL, url);
         e.putBoolean(K_AUTOSTART, autostart);
+        e.putBoolean(K_TLS, tls);
+        e.putString(K_CA_PEM, caPem);
         e.apply();
     }
 }

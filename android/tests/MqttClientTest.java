@@ -114,7 +114,89 @@ public final class MqttClientTest {
         client.stop();
       }
     }
-    System.out.println("MQTT framing, reconnect and retained HLS configuration checks passed");
+    qos1();
+    check(MqttTls.matchesDns("broker.example.test", "*.example.test"), "allow one DNS wildcard label");
+    check(!MqttTls.matchesDns("other.broker.example.test", "*.example.test"), "deny two wildcard labels");
+    System.out.println("MQTT framing, QoS 1, reconnect and retained HLS configuration checks passed");
+  }
+
+  private static void qos1() throws Exception {
+    String command = "camoverlay/synthetic/v2/command";
+    String state = "camoverlay/synthetic/v2/state";
+    List<String> delivered = new ArrayList<>();
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    CountDownLatch commands = new CountDownLatch(3);
+    CountDownLatch allAcked = new CountDownLatch(1);
+    CountDownLatch received = new CountDownLatch(1);
+    try (ServerSocket server = new ServerSocket(0, 5, InetAddress.getLoopbackAddress())) {
+      Thread broker = new Thread(() -> {
+        try (Socket connection = server.accept()) {
+          connection.setSoTimeout(4000);
+          DataInputStream in = new DataInputStream(connection.getInputStream());
+          OutputStream out = connection.getOutputStream();
+          check(in.readUnsignedByte() == 0x10, "v2 CONNECT");
+          readBody(in);
+          out.write(new byte[]{0x20, 2, 0, 0});
+          acknowledgeSubscription(in, out, ORIGIN, 1, false);
+          acknowledgeSubscription(in, out, TOPIC, 2, false);
+          check(in.readUnsignedByte() == 0x82, "v2 exact subscription");
+          byte[] subscription = readBody(in);
+          byte[] expected = publishBody(command, "\u0001");
+          check(subscription[0] == 0 && subscription[1] == 3 && Arrays.equals(expected,
+              Arrays.copyOfRange(subscription, 2, subscription.length)), "v2 requests QoS 1");
+          out.write(new byte[]{(byte) 0x90, 3, 0, 3, 1});
+          out.flush();
+          check(in.readUnsignedByte() == 0x31, "single canonical online availability");
+          readBody(in);
+          out.write(publishPacket(0x30, command, "ignored-qos0"));
+          out.write(publishPacket(0x32, command, "\000\011live"));
+          out.write(publishPacket(0x3A, command, "\000\011duplicate"));
+          out.write(publishPacket(0x33, command, "\000\012retained"));
+          out.flush();
+          for (int id : new int[]{9, 9, 10}) {
+            check(in.readUnsignedByte() == 0x40 && Arrays.equals(readBody(in), new byte[]{0, (byte) id}),
+                "PUBACK echoes incoming QoS 1 packet ID");
+          }
+          allAcked.countDown();
+          check(in.readUnsignedByte() == 0x33, "retained outgoing state uses QoS 1");
+          byte[] body = readBody(in);
+          byte[] name = publishBody(state, "");
+          check(Arrays.equals(Arrays.copyOfRange(body, 0, name.length), name)
+              && body.length == name.length + 4 && body[body.length - 2] == '{' && body[body.length - 1] == '}',
+              "outgoing state body has topic, packet ID and payload");
+          out.write(new byte[]{0x40, 2, body[name.length], body[name.length + 1]});
+          out.flush();
+          received.countDown();
+        } catch (Exception | AssertionError error) {
+          failure.set(error);
+          received.countDown();
+        }
+      }, "fake-mqtt-qos1-broker");
+      broker.setDaemon(true);
+      broker.start();
+      MqttClient client = new MqttClient("127.0.0.1", server.getLocalPort(), "synthetic-v2", "", "",
+          TOPIC, ORIGIN, "camoverlay/synthetic/availability", "offline", command, false, "",
+          new MqttClient.Listener() {
+            public void onConnected() { }
+            public void onMessage(String topic, String payload, boolean retained) {
+              delivered.add(payload + " " + retained);
+              commands.countDown();
+            }
+            public void onDisconnected(String reason) { }
+          });
+      try {
+        client.start();
+        check(commands.await(4, TimeUnit.SECONDS), "v2 packets are delivered");
+        check(allAcked.await(4, TimeUnit.SECONDS), "v2 packets were acknowledged");
+        check(client.hasV2Subscription() && client.publishQos1(state, "{}", true), "v2 can publish state");
+        check(received.await(4, TimeUnit.SECONDS), "broker got QoS 1 acknowledgments and state");
+        if (failure.get() != null) throw new AssertionError(failure.get());
+        check(delivered.equals(Arrays.asList("live false", "duplicate false", "retained true")),
+            "QoS 0 commands are ignored and retained delivery is marked");
+      } finally {
+        client.stop();
+      }
+    }
   }
 
   private static void rejectBeforeBody(ServerSocket server, byte[] malformed) throws IOException {

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CamOverlay v2 reply",
+  "type": "object",
+  "required": ["v", "request_id", "action", "status", "revision"],
+  "additionalProperties": false,
+  "properties": {
+    "v": {"const": 2},
+    "request_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+    "action": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,47}$"},
+    "status": {"enum": ["applied", "conflict", "rejected", "unsupported"]},
+    "revision": {"type": "integer", "minimum": 0},
+    "reason": {"type": "string"}
+  }
+}

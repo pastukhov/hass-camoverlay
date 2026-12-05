@@ -1,0 +1,26 @@
+{
+  "clock_ms": 1796460000000,
+  "command": {
+    "v": 2,
+    "request_id": "settings-1",
+    "client_id": "fixture-controller",
+    "action": "settings.patch",
+    "expires_at_ms": 1796460030000,
+    "expected_revision": 0,
+    "data": {"clock": {"enabled": true, "format": "24h"}}
+  },
+  "reply": {
+    "v": 2,
+    "request_id": "settings-1",
+    "action": "settings.patch",
+    "status": "applied",
+    "revision": 1
+  },
+  "state": {
+    "v": 2,
+    "revision": 1,
+    "settings": {"clock": {"enabled": true, "format": "24h"}},
+    "fixed": {},
+    "presets": {}
+  }
+}

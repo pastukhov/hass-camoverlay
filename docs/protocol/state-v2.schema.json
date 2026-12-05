@@ -1,0 +1,22 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CamOverlay v2 retained state",
+  "type": "object",
+  "required": ["v", "revision", "settings", "fixed", "presets"],
+  "additionalProperties": false,
+  "properties": {
+    "v": {"const": 2},
+    "revision": {"type": "integer", "minimum": 0},
+    "settings": {"type": "object"},
+    "fixed": {
+      "type": "object", "maxProperties": 32,
+      "propertyNames": {"pattern": "^[A-Za-z0-9_-]{1,64}$"},
+      "additionalProperties": {"type": "object", "required": ["id"]}
+    },
+    "presets": {
+      "type": "object", "maxProperties": 24,
+      "propertyNames": {"pattern": "^[A-Za-z0-9_-]{1,64}$"},
+      "additionalProperties": {"type": "object", "required": ["id", "name", "settings"]}
+    }
+  }
+}
