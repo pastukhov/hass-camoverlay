@@ -7,7 +7,7 @@ CamOverlay publishes signed APKs using stable asset names.
 | Android TV | `CamOverlay-TV.apk` | `com.local.camoverlay.intercom` |
 | Android phone | `CamOverlay-Remote.apk` | `com.local.camoverlay.remote` |
 
-Open the fork's [releases](https://github.com/pastukhov/hass-camoverlay/releases/latest) in an updater or enter the repository URL in Komi Store. Select the APK corresponding to the installed package when the updater asks for an asset. On Android TV, the same TV APK can be downloaded directly and opened in the device's package installer if the updater's UI is unavailable.
+Open the fork's [releases](https://github.com/pastukhov/hass-camoverlay/releases/latest) in an updater or enter the repository URL in Komi Store. Select the APK corresponding to the installed package when the updater asks for an asset. On Android TV, the same TV APK can be downloaded directly and opened in the device's package installer if the updater's UI is unavailable. In [Obtainium](https://github.com/ImranR98/Obtainium), use the GitHub repository URL and an APK filter of `CamOverlay-TV\.apk$` or `CamOverlay-Remote\.apk$` to choose between the two assets.
 
 Each package keeps its existing signing certificate. Increase its Android `versionCode` for subsequent builds of that package. Public releases include a SHA-256 manifest and a source revision.
 
