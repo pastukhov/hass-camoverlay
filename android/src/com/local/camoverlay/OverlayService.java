@@ -1,14 +1,19 @@
 package com.local.camoverlay;
 
 import android.app.Service;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.os.Binder;
 import android.os.Build;
 import android.os.IBinder;
+import android.os.PowerManager;
+import android.provider.Settings;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
@@ -35,20 +40,24 @@ public class OverlayService extends Service {
     private WindowManager wm;
     private View decor;          // what we hand to the WindowManager
     private final List<StreamCell> cells = new ArrayList<>();
-    private String[] currentUrls;
+    private NoticeOverlay notices;
     private boolean shown = false;
 
-    @Override
-    public int onStartCommand(Intent intent, int flags, int startId) {
-        String action = intent != null ? intent.getStringExtra("action") : "show";
-        if ("stop".equals(action) || ("toggle".equals(action) && shown)) {
-            stopSelf();
-            return START_NOT_STICKY;
-        }
-        // (re)build the overlay with the latest parameters
-        teardown();
+    final class LocalBinder extends Binder {
+        OverlayService service() { return OverlayService.this; }
+    }
 
+    @Override public void onCreate() {
+        super.onCreate();
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
+        notices = new NoticeOverlay(this);
+    }
+
+    NoticeOverlay notices() { return notices; }
+
+    boolean showCamera(Intent intent) {
+        stopCamera();
+        if (!canShow(this)) return false;
         boolean isTv = getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
         String mode = intent != null ? intent.getStringExtra("mode") : null;
 
@@ -58,9 +67,9 @@ public class OverlayService extends Service {
             buildPip(intent, isTv);
         }
 
-        if (!shown) return START_NOT_STICKY;
-        for (StreamCell c : cells) c.start();
-        return START_STICKY;
+        if (!shown) stopCamera();
+        else for (StreamCell c : cells) c.start();
+        return shown;
     }
 
     // ---------------------------------------------------------------- full screen
@@ -68,8 +77,7 @@ public class OverlayService extends Service {
     /** Full-screen grid of cameras, each cell filling its area (CENTER_CROP). */
     private void buildFull(Intent intent, boolean isTv) {
         String[] urls = normalize(intent != null ? intent.getStringArrayExtra("urls") : null,
-                Config.DEFAULT_FULL_URL);
-        currentUrls = urls;
+                new Prefs(this).url());
         int cols = intent != null ? intent.getIntExtra("cols", 1) : 1;
         int rows = intent != null ? intent.getIntExtra("rows", 1) : 1;
         int screenW = getResources().getDisplayMetrics().widthPixels;
@@ -108,15 +116,13 @@ public class OverlayService extends Service {
         if (!isTv) {
             TextView close = makeButton("✕", Gravity.TOP | Gravity.RIGHT);
             close.setOnClickListener(new View.OnClickListener() {
-                public void onClick(View v) { stopSelf(); }
+                public void onClick(View v) { stopCamera(); }
             });
             root.addView(close);
         }
 
         decor = root;
-        int overlayType = (Build.VERSION.SDK_INT >= 26)
-                ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                : WindowManager.LayoutParams.TYPE_PHONE;
+        int overlayType = windowType();
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -132,9 +138,7 @@ public class OverlayService extends Service {
         try {
             wm.addView(decor, lp);
             shown = true;
-        } catch (Throwable t) {
-            stopSelf();
-        }
+        } catch (RuntimeException unavailable) { }
     }
 
     // ---------------------------------------------------------------- picture-in-picture
@@ -157,8 +161,7 @@ public class OverlayService extends Service {
             else if ("br".equals(corner)) { gravityX = Gravity.RIGHT; gravityY = Gravity.BOTTOM; }
             else { gravityX = Gravity.RIGHT; gravityY = Gravity.TOP; }
         }
-        urls = normalize(urls, Config.DEFAULT_PIP_URL);
-        currentUrls = urls;
+        urls = normalize(urls, new Prefs(this).url());
 
         // Plain rectangular card, no border / rounding / inset — the cameras fill
         // it edge to edge. A soft elevation keeps the floating PiP readable.
@@ -210,14 +213,14 @@ public class OverlayService extends Service {
                     fi.putExtra("cols", cr[0]);
                     fi.putExtra("rows", cr[1]);
                     fi.putExtra("urls", fsUrls);
-                    try { startService(fi); } catch (Throwable ignored) {}
+                    showCamera(fi);
                 }
             });
             card.addView(fsBtn);
 
             TextView closeBtn = makeButton("✕", Gravity.TOP | Gravity.RIGHT);
             closeBtn.setOnClickListener(new View.OnClickListener() {
-                public void onClick(View v) { stopSelf(); }
+                public void onClick(View v) { stopCamera(); }
             });
             card.addView(closeBtn);
         }
@@ -231,9 +234,7 @@ public class OverlayService extends Service {
                 FrameLayout.LayoutParams.WRAP_CONTENT));
         decor = wrapper;
 
-        int overlayType = (Build.VERSION.SDK_INT >= 26)
-                ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                : WindowManager.LayoutParams.TYPE_PHONE;
+        int overlayType = windowType();
         WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                 WindowManager.LayoutParams.WRAP_CONTENT,
                 WindowManager.LayoutParams.WRAP_CONTENT,
@@ -253,9 +254,7 @@ public class OverlayService extends Service {
         try {
             wm.addView(decor, lp);
             shown = true;
-        } catch (Throwable t) {
-            stopSelf();
-        }
+        } catch (RuntimeException unavailable) { }
     }
 
     /** Drop empty entries and fall back to the default URL where needed. */
@@ -296,20 +295,45 @@ public class OverlayService extends Service {
         return t;
     }
 
-    private void teardown() {
+    boolean stopCamera() {
+        boolean wasShown = shown;
         for (StreamCell c : cells) c.destroy();
         cells.clear();
         if (wm != null && decor != null) {
             try { wm.removeView(decor); } catch (Throwable ignored) {}
         }
         decor = null; shown = false;
+        return wasShown;
     }
 
     @Override
     public void onDestroy() {
+        notices.close();
+        stopCamera();
         super.onDestroy();
-        teardown();
     }
 
-    @Override public IBinder onBind(Intent intent) { return null; }
+    static int windowType() {
+        return Build.VERSION.SDK_INT >= 26 ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+                : WindowManager.LayoutParams.TYPE_PHONE;
+    }
+
+    static boolean hasPermission(Context context) {
+        return Build.VERSION.SDK_INT < 23 || Settings.canDrawOverlays(context);
+    }
+
+    static boolean screenOn(Context context) {
+        PowerManager power = (PowerManager) context.getSystemService(Context.POWER_SERVICE);
+        if (power == null) return false;
+        if (Build.VERSION.SDK_INT < 20) return power.isScreenOn();
+        if (!power.isInteractive()) return false;
+        WindowManager manager = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
+        return manager != null && manager.getDefaultDisplay().getState() == Display.STATE_ON;
+    }
+
+    static boolean canShow(Context context) {
+        return hasPermission(context) && screenOn(context);
+    }
+
+    @Override public IBinder onBind(Intent intent) { return new LocalBinder(); }
 }

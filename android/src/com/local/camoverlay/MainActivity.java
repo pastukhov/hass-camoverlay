@@ -40,7 +40,7 @@ public class MainActivity extends Activity {
     private Theme th;
     private boolean tv;
 
-    private EditText edHost, edPort, edUser, edPass, edDevice, edUrl;
+    private EditText edHost, edPort, edUser, edPass, edDevice, edUrl, edHlsOrigin;
     private Switch swAutostart;
     private Button toggleBtn;
     private TextView stService, stMqtt, stOverlay, stNotif, stBattery, diag;
@@ -115,7 +115,10 @@ public class MainActivity extends Activity {
         edPass = field(cfg, "Пароль", prefs.pass(),
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         edDevice = field(cfg, "Имя устройства (топик)", prefs.device(), InputType.TYPE_CLASS_TEXT);
-        edUrl = field(cfg, "URL потока (кадр JPEG)", prefs.url(), InputType.TYPE_CLASS_TEXT);
+        edUrl = field(cfg, "URL камеры", prefs.url(), InputType.TYPE_CLASS_TEXT);
+        edHlsOrigin = field(cfg, "Адрес HLS-сервера домофона", prefs.hlsOrigin(),
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        cfg.addView(hint("Укажите схему, адрес и порт. Пустое поле оставляет только текст и фото."));
 
         cfg.addView(switchRow());
         cfg.addView(filledButton("Сохранить и перезапустить", new View.OnClickListener() {
@@ -193,10 +196,16 @@ public class MainActivity extends Activity {
         try { port = Integer.parseInt(edPort.getText().toString().trim()); } catch (Exception ignored) {}
         String dev = edDevice.getText().toString().trim();
         if (dev.length() == 0) dev = tv ? "tv" : "phone";
+        String hlsOrigin = edHlsOrigin.getText().toString().trim();
+        if (!hlsOrigin.isEmpty() && NoticeCommand.origin(hlsOrigin) == null) {
+            edHlsOrigin.setError("Введите адрес в формате http://сервер:порт");
+            edHlsOrigin.requestFocus();
+            return;
+        }
         prefs.save(
                 edHost.getText().toString().trim(), port,
                 edUser.getText().toString().trim(), edPass.getText().toString(),
-                dev, edUrl.getText().toString().trim(), swAutostart.isChecked());
+                dev, edUrl.getText().toString().trim(), hlsOrigin, swAutostart.isChecked());
         // restart service to pick up new config
         Intent svc = new Intent(this, ControlService.class);
         stopService(svc);
@@ -247,6 +256,7 @@ public class MainActivity extends Activity {
         sb.append("Брокер: ").append(ControlService.BROKER).append('\n');
         sb.append("Топик команд: ").append(prefs.cmdTopic()).append('\n');
         sb.append("Топик доступности: ").append(prefs.availTopic()).append('\n');
+        sb.append("Карточка: ").append(ControlService.LAST_NOTICE).append('\n');
         sb.append("MQTT: ").append(ControlService.MQTT_CONNECTED ? "подключён" : "нет").append('\n');
         sb.append("Посл. команда: ").append(ControlService.LAST_CMD);
         if (ago >= 0) sb.append("  (").append(ago).append(" c назад)");

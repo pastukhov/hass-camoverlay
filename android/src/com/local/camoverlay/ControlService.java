@@ -6,23 +6,35 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.ServiceConnection;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Point;
+import android.hardware.display.DisplayManager;
 import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
-import android.provider.Settings;
+import android.os.SystemClock;
 import android.view.Display;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowManager;
 
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
+import org.json.JSONTokener;
+
+import java.net.URI;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 
 /**
  * Always-on foreground service. Connects to MQTT, listens for commands on
@@ -36,23 +48,71 @@ public class ControlService extends Service {
     public static volatile boolean MQTT_CONNECTED = false;
     public static volatile String LAST_CMD = "-";
     public static volatile long LAST_CMD_TIME = 0;
+    public static volatile String LAST_NOTICE = "-";
     public static volatile String LAST_ERROR = "-";
     public static volatile String BROKER = "-";
 
-    private MqttClient mqtt;
+    private volatile MqttClient mqtt;
     private Prefs prefs;
     private View keepAlive;   // 1x1 invisible overlay that pins process priority
     private final Handler main = new Handler(Looper.getMainLooper());
+    private final CommandQueue commands = new CommandQueue(8, main::post);
+    private final ThreadPoolExecutor outgoing = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
+            new ArrayBlockingQueue<>(32), new ThreadPoolExecutor.DiscardPolicy());
+    private NoticeController notices;
+    private OverlayService renderer;
+    private DisplayManager displays;
+    private boolean bound;
+    private volatile boolean destroyed;
+    private volatile long screenGeneration;
+
+    private final ServiceConnection overlayConnection = new ServiceConnection() {
+        @Override public void onServiceConnected(ComponentName name, IBinder binder) {
+            if (destroyed) return;
+            renderer = ((OverlayService.LocalBinder) binder).service();
+            notices.setOverlay(renderer.notices());
+            connectMqtt();
+        }
+
+        @Override public void onServiceDisconnected(ComponentName name) {
+            notices.setOverlay(null);
+            renderer = null;
+        }
+    };
+
+    private final BroadcastReceiver screenChanges = new BroadcastReceiver() {
+        @Override public void onReceive(Context context, Intent intent) {
+            if (Intent.ACTION_SCREEN_OFF.equals(intent.getAction())) screenOff();
+            else if (OverlayService.screenOn(ControlService.this)) addKeepAliveWindow();
+        }
+    };
+
+    private final DisplayManager.DisplayListener displayChanges = new DisplayManager.DisplayListener() {
+        @Override public void onDisplayAdded(int id) { }
+        @Override public void onDisplayRemoved(int id) { }
+        @Override public void onDisplayChanged(int id) {
+            if (id != Display.DEFAULT_DISPLAY) return;
+            if (OverlayService.screenOn(ControlService.this)) addKeepAliveWindow();
+            else screenOff();
+        }
+    };
 
     @Override
     public void onCreate() {
         super.onCreate();
         prefs = new Prefs(this);
+        notices = new NoticeController(main, this::publishNoticeStatus);
         startForegroundNotice();
+        IntentFilter filter = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+        filter.addAction(Intent.ACTION_SCREEN_ON);
+        registerReceiver(screenChanges, filter);
+        displays = (DisplayManager) getSystemService(DISPLAY_SERVICE);
+        if (displays != null) displays.registerDisplayListener(displayChanges, main);
         addKeepAliveWindow();
         scheduleWatchdog();
-        connectMqtt();
         RUNNING = true;
+        bound = bindService(new Intent(this, OverlayService.class), overlayConnection, BIND_AUTO_CREATE);
+        if (!bound) connectMqtt();
     }
 
     /**
@@ -88,14 +148,12 @@ public class ControlService extends Service {
      * the user but a real, drawn window as far as the system is concerned.
      */
     private void addKeepAliveWindow() {
-        if (Build.VERSION.SDK_INT >= 23 && !Settings.canDrawOverlays(this)) return;
+        if (keepAlive != null || !OverlayService.canShow(this)) return;
         try {
             WindowManager wm = (WindowManager) getSystemService(WINDOW_SERVICE);
             keepAlive = new View(this);
             keepAlive.setBackgroundColor(Color.TRANSPARENT);
-            int type = (Build.VERSION.SDK_INT >= 26)
-                    ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-                    : WindowManager.LayoutParams.TYPE_PHONE;
+            int type = OverlayService.windowType();
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                     1, 1, type,
                     WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
@@ -126,22 +184,39 @@ public class ControlService extends Service {
         return START_STICKY;
     }
 
+    private void screenOff() {
+        screenGeneration++;
+        notices.close();
+        removeKeepAliveWindow();
+        if (renderer != null && renderer.stopCamera()) publishState("idle");
+    }
+
     private void connectMqtt() {
-        if (mqtt != null) mqtt.stop();
+        if (mqtt != null) return;
         BROKER = prefs.host() + ":" + prefs.port();
+        if (prefs.host().isEmpty()) {
+            LAST_ERROR = "MQTT broker is not configured";
+            return;
+        }
+        final String topic = prefs.cmdTopic();
+        final URI hlsOrigin = NoticeCommand.origin(prefs.hlsOrigin());
         String clientId = "camoverlay-" + prefs.device() + "-" + (System.currentTimeMillis() % 100000);
         mqtt = new MqttClient(
                 prefs.host(), prefs.port(), clientId, prefs.user(), prefs.pass(),
-                prefs.cmdTopic(), prefs.availTopic(), "offline",
+                topic, prefs.availTopic(), "offline",
                 new MqttClient.Listener() {
                     public void onConnected() {
+                        if (destroyed) return;
                         MQTT_CONNECTED = true;
                         LAST_ERROR = "-";
                     }
-                    public void onMessage(String topic, String payload) {
-                        handleCommand(payload);
+                    public void onMessage(String receivedTopic, String payload, boolean retained) {
+                        if (!destroyed && topic.equals(receivedTopic)) {
+                            handleCommand(payload, retained, hlsOrigin);
+                        }
                     }
                     public void onDisconnected(String reason) {
+                        if (destroyed) return;
                         MQTT_CONNECTED = false;
                         LAST_ERROR = reason;
                     }
@@ -149,47 +224,91 @@ public class ControlService extends Service {
         mqtt.start();
     }
 
-    private void handleCommand(final String payload) {
-        LAST_CMD = payload;
-        LAST_CMD_TIME = System.currentTimeMillis();
-        main.post(new Runnable() {
-            public void run() { dispatch(payload); }
-        });
-    }
-
-    private void dispatch(String payload) {
+    /** Runs on the MQTT reader thread. Only validated notice metadata and bounded images reach main. */
+    private void handleCommand(String payload, boolean retained, URI hlsOrigin) {
+        long now = System.currentTimeMillis();
+        long elapsed = SystemClock.elapsedRealtime();
+        long generation = screenGeneration;
+        LAST_CMD_TIME = now;
         String action;
         String size = "quarter", corner = "br", url = null;
         String[] cameras = null;
         try {
-            String t = payload.trim();
-            if (t.startsWith("{")) {
-                JSONObject j = new JSONObject(t);
-                action = j.optString("action", "");
-                size = j.optString("size", size);
-                corner = j.optString("corner", corner);
-                if (j.has("url")) url = j.optString("url");
-                JSONArray arr = j.optJSONArray("cameras");
-                if (arr != null && arr.length() > 0) {
-                    int n = Math.min(arr.length(), 4);   // grid supports up to 4
-                    cameras = new String[n];
-                    for (int k = 0; k < n; k++) cameras[k] = arr.optString(k);
+            String trimmed = payload.trim();
+            if (trimmed.startsWith("{")) {
+                JSONTokener tokens = new JSONTokener(trimmed);
+                Object value = tokens.nextValue();
+                if (!(value instanceof JSONObject) || tokens.nextClean() != 0) {
+                    throw new JSONException("invalid command");
+                }
+                JSONObject json = (JSONObject) value;
+                action = json.optString("action", "");
+                if ("notify".equals(action)) {
+                    LAST_CMD = "notify";
+                    NoticeCommand.Parsed parsed = NoticeCommand.parse(json, retained, now, hlsOrigin);
+                    LAST_CMD = "notify " + parsed.command.kind;
+                    long absoluteDeadline = elapsed + (parsed.command.expiresAt - now);
+                    long displayDeadline = Math.min(absoluteDeadline, elapsed + parsed.command.duration);
+                    boolean screenAtReceipt = OverlayService.screenOn(this);
+                    boolean admitted = commands.submit(() -> {
+                        if (destroyed) return;
+                        boolean screenOn = screenAtReceipt && generation == screenGeneration
+                                && OverlayService.screenOn(this);
+                        notices.receive(parsed, absoluteDeadline, displayDeadline, screenOn,
+                                OverlayService.hasPermission(this));
+                    });
+                    if (!admitted) publishNoticeStatus(parsed.command, "skipped", "queue_full");
+                    return;
+                }
+                if ("pip".equals(action) || "full".equals(action)) {
+                    size = json.optString("size", size);
+                    corner = json.optString("corner", corner);
+                    if (json.has("url")) url = json.optString("url");
+                    JSONArray arr = json.optJSONArray("cameras");
+                    if (arr != null && arr.length() > 0) {
+                        cameras = new String[Math.min(arr.length(), 4)];
+                        for (int k = 0; k < cameras.length; k++) cameras[k] = arr.optString(k);
+                    }
                 }
             } else {
-                // plain text: "full" | "stop" | "pip quarter br"
-                String[] p = t.split("\\s+");
-                action = p.length > 0 ? p[0] : "";
-                if (p.length > 1) size = p[1];
-                if (p.length > 2) corner = p[2];
+                String[] parts = trimmed.split("\\s+", 4);
+                action = parts[0];
+                if (parts.length > 1) size = parts[1];
+                if (parts.length > 2) corner = parts[2];
             }
-        } catch (Throwable e) {
-            LAST_ERROR = "bad cmd: " + e.getMessage();
+        } catch (JSONException | StackOverflowError invalid) {
+            LAST_ERROR = "invalid MQTT command";
             return;
         }
 
-        // One or many camera URLs; null entries fall back to the device default.
-        String[] urls = (cameras != null) ? cameras : new String[]{ url };
+        if (!"pip".equals(action) && !"full".equals(action) && !"stop".equals(action)) {
+            LAST_CMD = "unknown";
+            LAST_ERROR = "unknown MQTT action";
+            return;
+        }
+        LAST_CMD = action;
+        if ("stop".equals(action)) {
+            commands.stop(this::stopWindows);
+            return;
+        }
+        final String cameraSize = "small".equals(size) ? "small" : "quarter";
+        final String cameraCorner = "tl".equals(corner) || "tr".equals(corner) || "bl".equals(corner)
+                ? corner : "br";
+        final String[] urls = cameras != null ? cameras : new String[]{ url };
+        commands.submit(() -> {
+            if (generation == screenGeneration) dispatchCamera(action, cameraSize, cameraCorner, urls);
+        });
+    }
 
+    private void stopWindows() {
+        if (destroyed) return;
+        notices.close();
+        if (renderer != null) renderer.stopCamera();
+        publishState("idle");
+    }
+
+    private void dispatchCamera(String action, String size, String corner, String[] urls) {
+        if (destroyed) return;
         if ("full".equals(action)) {
             // Full-screen as an overlay window (NOT an Activity): on MiTV, pausing
             // an activity force-stops the whole package, which would kill this
@@ -201,8 +320,7 @@ public class ControlService extends Service {
             i.putExtra("cols", cr[0]);
             i.putExtra("rows", cr[1]);
             i.putExtra("urls", urls);
-            try { startService(i); } catch (Throwable e) { LAST_ERROR = "full: " + e.getMessage(); }
-            publishState("full");
+            publishState(renderer != null && renderer.showCamera(i) ? "full" : "idle");
         } else if ("pip".equals(action)) {
             int[] cr = gridDims(urls.length);
             int cols = cr[0], rows = cr[1];
@@ -219,15 +337,7 @@ public class ControlService extends Service {
             i.putExtra("corner", corner);
             i.putExtra("margin", 24);
             i.putExtra("urls", urls);
-            try { startService(i); } catch (Throwable e) { LAST_ERROR = "pip: " + e.getMessage(); }
-            publishState("pip:" + size + ":" + corner);
-        } else if ("stop".equals(action)) {
-            Intent i = new Intent(this, OverlayService.class);
-            i.putExtra("action", "stop");
-            try { startService(i); } catch (Throwable ignored) {}
-            publishState("idle");
-        } else {
-            LAST_ERROR = "unknown action: " + action;
+            publishState(renderer != null && renderer.showCamera(i) ? "pip:" + size + ":" + corner : "idle");
         }
     }
 
@@ -251,7 +361,24 @@ public class ControlService extends Service {
     }
 
     private void publishState(String state) {
-        if (mqtt != null) mqtt.publish(prefs.stateTopic(), state, true);
+        MqttClient client = mqtt;
+        if (client != null) outgoing.execute(() -> client.publish(prefs.stateTopic(), state, true));
+    }
+
+    private void publishNoticeStatus(NoticeCommand command, String status, String reason) {
+        LAST_NOTICE = command.kind + " " + status + (reason == null ? "" : " " + reason);
+        MqttClient client = mqtt;
+        if (client == null) return;
+        outgoing.execute(() -> {
+            try {
+                JSONObject data = new JSONObject();
+                data.put("event_id", command.eventId);
+                data.put("kind", command.kind);
+                data.put("status", status);
+                if (reason != null) data.put("reason", reason);
+                client.publish(prefs.noticeStatusTopic(), data.toString(), false);
+            } catch (JSONException ignored) { }
+        });
     }
 
     private void startForegroundNotice() {
@@ -280,15 +407,21 @@ public class ControlService extends Service {
 
     @Override
     public void onDestroy() {
-        super.onDestroy();
+        destroyed = true;
         RUNNING = false;
         MQTT_CONNECTED = false;
+        unregisterReceiver(screenChanges);
+        if (displays != null) displays.unregisterDisplayListener(displayChanges);
+        notices.destroy();
         removeKeepAliveWindow();
-        if (mqtt != null) {
-            mqtt.publish(prefs.availTopic(), "offline", true);
-            mqtt.stop();
-            mqtt = null;
-        }
+        if (renderer != null) renderer.stopCamera();
+        if (bound) unbindService(overlayConnection);
+        main.removeCallbacksAndMessages(null);
+        MqttClient client = mqtt;
+        mqtt = null;
+        if (client != null) client.stop(); // Loss of the socket publishes the broker's Last-Will.
+        outgoing.shutdownNow();
+        super.onDestroy();
     }
 
     @Override public IBinder onBind(Intent intent) { return null; }

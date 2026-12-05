@@ -4,7 +4,7 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 
-/** App configuration, persisted in SharedPreferences. Defaults point at our broker/stream. */
+/** App configuration, persisted in SharedPreferences. Configure the broker and streams in the settings UI. */
 public class Prefs {
 
     private static final String FILE = "camoverlay";
@@ -15,13 +15,10 @@ public class Prefs {
     public static final String K_PASS = "broker_pass";
     public static final String K_DEVICE = "device_id";
     public static final String K_URL = "stream_url";
+    public static final String K_HLS_ORIGIN = "notice_hls_origin";
     public static final String K_AUTOSTART = "autostart";
 
-    public static final String DEF_HOST = "192.168.2.113";
     public static final int DEF_PORT = 1883;
-    public static final String DEF_USER = "mqtt";
-    public static final String DEF_PASS = "mqtt";
-    public static final String DEF_URL = Config.DEFAULT_FULL_URL;
 
     private final SharedPreferences sp;
     private final boolean isTv;
@@ -34,11 +31,12 @@ public class Prefs {
 
     public boolean isTv() { return isTv; }
 
-    public String host()   { return sp.getString(K_HOST, DEF_HOST); }
+    public String host()   { return sp.getString(K_HOST, ""); }
     public int port()      { return sp.getInt(K_PORT, DEF_PORT); }
-    public String user()   { return sp.getString(K_USER, DEF_USER); }
-    public String pass()   { return sp.getString(K_PASS, DEF_PASS); }
-    public String url()    { return sp.getString(K_URL, DEF_URL); }
+    public String user()   { return sp.getString(K_USER, ""); }
+    public String pass()   { return sp.getString(K_PASS, ""); }
+    public String url()    { return sp.getString(K_URL, ""); }
+    public String hlsOrigin() { return sp.getString(K_HLS_ORIGIN, ""); }
     public boolean autostart() { return sp.getBoolean(K_AUTOSTART, true); }
 
     public String device() {
@@ -49,9 +47,10 @@ public class Prefs {
     public String cmdTopic()   { return baseTopic() + "/cmd"; }
     public String availTopic() { return baseTopic() + "/availability"; }
     public String stateTopic() { return baseTopic() + "/state"; }
+    public String noticeStatusTopic() { return baseTopic() + "/notice_status"; }
 
     public void save(String host, int port, String user, String pass,
-                     String device, String url, boolean autostart) {
+                     String device, String url, String hlsOrigin, boolean autostart) {
         SharedPreferences.Editor e = sp.edit();
         e.putString(K_HOST, host);
         e.putInt(K_PORT, port);
@@ -59,6 +58,7 @@ public class Prefs {
         e.putString(K_PASS, pass);
         e.putString(K_DEVICE, device);
         e.putString(K_URL, url);
+        e.putString(K_HLS_ORIGIN, hlsOrigin);
         e.putBoolean(K_AUTOSTART, autostart);
         e.apply();
     }

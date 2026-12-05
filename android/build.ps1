@@ -1,10 +1,11 @@
 $ErrorActionPreference = "Stop"
-$root = "C:\Users\LocalAdmin\Documents\claude\pip"
-$env:JAVA_HOME = "$root\tools\jdk\jdk-17.0.19+10"
-$java = "$env:JAVA_HOME\bin\java.exe"
+if (-not $env:JAVA_HOME) { throw "Set JAVA_HOME to JDK 17" }
+if (-not $env:ANDROID_SDK_ROOT) { throw "Set ANDROID_SDK_ROOT" }
+if (-not $env:CAMOVERLAY_KEYSTORE -or -not $env:CAMOVERLAY_KS_PASS) { throw "Set CAMOVERLAY_KEYSTORE and CAMOVERLAY_KS_PASS" }
 $javac = "$env:JAVA_HOME\bin\javac.exe"
-$sdk = "$root\tools\sdk"
-$bt = Get-ChildItem "$sdk\build-tools" | Sort-Object Name -Descending | Select-Object -First 1 | ForEach-Object { $_.FullName }
+$sdk = $env:ANDROID_SDK_ROOT
+$bt = "$sdk\build-tools\34.0.0"
+$keyAlias = if ($env:CAMOVERLAY_KEY_ALIAS) { $env:CAMOVERLAY_KEY_ALIAS } else { "camoverlay-intercom" }
 $androidJar = "$sdk\platforms\android-34\android.jar"
 $aapt2 = "$bt\aapt2.exe"
 $aapt = "$bt\aapt.exe"
@@ -15,14 +16,14 @@ $apksigner = "$bt\apksigner.bat"
 Write-Host "build-tools: $bt"
 Write-Host "android.jar: $androidJar"
 
-$app = "$root\app"
-$out = "$root\build"
+$app = $PSScriptRoot
+$out = "$app\build"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force -Path "$out\classes" | Out-Null
 
 # 1. compile java
 $src = Get-ChildItem "$app\src" -Recurse -Filter *.java | ForEach-Object { $_.FullName }
-& $javac -encoding UTF-8 -source 8 -target 8 -bootclasspath $androidJar -classpath $androidJar -d "$out\classes" $src
+& $javac -encoding UTF-8 --release 8 -classpath $androidJar -d "$out\classes" $src
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 Write-Host "javac OK"
 
@@ -38,7 +39,7 @@ if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed" }
 Write-Host "aapt2 compile OK"
 
 # 3b. link manifest + resources into base apk
-& $aapt2 link -o "$out\base.apk" -I $androidJar "$out\res.flata" --manifest "$app\AndroidManifest.xml" --min-sdk-version 17 --target-sdk-version 22
+& $aapt2 link -o "$out\base.apk" -I $androidJar "$out\res.flata" --manifest "$app\AndroidManifest.xml" --min-sdk-version 17 --target-sdk-version 30
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 Write-Host "aapt2 link OK"
 
@@ -55,7 +56,7 @@ Write-Host "aapt add classes.dex OK"
 if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
 
 # 6. sign (release key; generate your own with keytool, see README)
-& $apksigner sign --ks "$root\camoverlay-release.keystore" --ks-pass pass:camoverlay --ks-key-alias camoverlay --key-pass pass:camoverlay --min-sdk-version 17 --out "$out\camoverlay.apk" "$out\aligned.apk"
+& $apksigner sign --ks $env:CAMOVERLAY_KEYSTORE --ks-pass env:CAMOVERLAY_KS_PASS --ks-key-alias $keyAlias --min-sdk-version 17 --out "$out\camoverlay.apk" "$out\aligned.apk"
 if ($LASTEXITCODE -ne 0) { throw "apksigner failed" }
 Write-Host "APK signed -> $out\camoverlay.apk"
 & $apksigner verify --print-certs "$out\camoverlay.apk" | Select-Object -First 2

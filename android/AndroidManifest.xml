@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
-    package="com.local.camoverlay"
-    android:versionCode="110"
-    android:versionName="1.2.1">
+    package="com.local.camoverlay.intercom"
+    android:versionCode="111"
+    android:versionName="1.2.2-intercom">
 
     <uses-sdk android:minSdkVersion="17" android:targetSdkVersion="30" />
 
@@ -17,7 +17,7 @@
     <uses-feature android:name="android.software.leanback" android:required="false" />
 
     <application
-        android:label="CamOverlay"
+        android:label="CamOverlay Домофон"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:banner="@drawable/banner"
@@ -25,11 +25,11 @@
         android:allowBackup="false">
 
         <activity
-            android:name=".MainActivity"
+            android:name="com.local.camoverlay.MainActivity"
             android:exported="true"
             android:icon="@mipmap/ic_launcher"
             android:banner="@drawable/banner"
-            android:label="CamOverlay">
+            android:label="CamOverlay Домофон">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -38,15 +38,15 @@
         </activity>
 
         <service
-            android:name=".OverlayService"
-            android:exported="true" />
+            android:name="com.local.camoverlay.OverlayService"
+            android:exported="false" />
 
         <service
-            android:name=".ControlService"
+            android:name="com.local.camoverlay.ControlService"
             android:exported="false" />
 
         <receiver
-            android:name=".BootReceiver"
+            android:name="com.local.camoverlay.BootReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

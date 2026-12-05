@@ -9,6 +9,7 @@ android/build-phone/
 # signing keys (never commit)
 *.keystore
 *.jks
+*.p12
 
 # android sdk / jdk (provide your own)
 tools/

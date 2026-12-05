@@ -1,70 +1,56 @@
-# CamOverlay — Android app
+# CamOverlay Intercom for Android TV
 
-A small, dependency-free Android app that draws a camera stream over other apps and is
-controlled from Home Assistant over MQTT. No Gradle, no AndroidX — it builds with plain
-`javac` → `d8` → `aapt2`.
+CamOverlay subscribes to `camoverlay/<device>/cmd` and displays notices and camera overlays over the current app. The TV fork installs as `com.local.camoverlay.intercom` and uses the launcher label **CamOverlay Домофон**.
 
-## What it does
+## Configure the TV
 
-- Connects to your MQTT broker and subscribes to `camoverlay/<device>/cmd`.
-- Renders the camera fullscreen (an `Activity`) or as a floating overlay window
-  (`SYSTEM_ALERT_WINDOW`), with on-screen controls on phones.
-- Runs as a foreground service, autostarts on boot, and publishes a retained
-  `online`/`offline` availability (Last-Will) and a `state` topic.
-- Provides a settings/diagnostics screen (broker, stream URL, device name,
-  permission checklist), adaptive to TV (D-pad) and phone (touch).
+1. Open CamOverlay and grant **Display over other apps**.
+2. Enter the MQTT broker host, port, login, and device name. The device name selects the MQTT topic suffix. A camera URL is optional for the legacy `pip` and `full` commands.
+3. For live intercom video, enter the RingHls server origin, for example `http://hls.example:19846`. Leave the field empty to enable text and JPEG cards only.
+4. Save and restart. Check that the service reports MQTT connected. On TVs that require an autostart setting, enable it for CamOverlay in the device settings.
 
-## Source
+Grant the TV MQTT identity read access to its `cmd` topic and write access to its `availability`, `state`, and `notice_status` topics. Publishers need write access to their target TVs’ exact `cmd` topics.
 
-```
-src/com/local/camoverlay/
-  MainActivity.java     # settings + readiness checklist UI (no XML, built in code)
-  ControlService.java   # foreground service: MQTT client + command dispatch
-  MqttClient.java       # hand-rolled MQTT 3.1.1 client over a raw socket
-  OverlayService.java   # the floating PiP window
-  FullActivity.java     # the fullscreen view
-  CamStream.java        # MJPEG frame fetcher
-  Prefs.java            # SharedPreferences config
-  BootReceiver.java     # autostart on boot
-  Config.java           # default stream URLs (edit or set in-app)
-```
+## MQTT notices
 
-## Configuration
+Publish `notify` on the exact command topic with QoS 0 and retain disabled. `event_at_ms` and `expires_at_ms` are Unix milliseconds. Use synchronized clocks. Keep `source`, `event_id`, and `event_at_ms` consistent for different stages of the same event. Keep the same `expires_at_ms` for `ring` and `video`.
 
-Everything can be set on the app's settings screen at runtime. If you want different
-build-time defaults, edit:
+| Field | Value |
+| --- | --- |
+| `action`, `v` | `"notify"`, `1` |
+| `kind` | `"result"`, `"ring"`, or `"video"` |
+| `source`, `event_id` | Printable ASCII identifiers, up to 128 characters each |
+| `event_at_ms`, `expires_at_ms` | Event time and absolute deadline |
+| `duration_ms` | Presentation limit from receipt, 1–120000 ms, bounded by the absolute deadline |
+| `title`, `message` | Required title up to 120 characters, optional body up to 500 characters |
+| `image_b64` | Optional JPEG for `result`, up to 512 KiB and 2 megapixels |
+| `video_url` | Required for `video`, using the configured origin and `/<32 hex>/live.m3u8` path |
 
-- `Config.java` — default stream URL (e.g. `http://HOST:1984/api/frame.jpeg?src=CAMERA`).
-- `Prefs.java` — default broker host/port/user/pass.
+HLS URLs use the configured scheme, host, and effective port without credentials, query, or fragment. Configure a trusted RingHls server that serves session-local segment paths. The player follows the playlist from that server.
 
-## Build (Windows / PowerShell)
+The app drops retained replays and expired commands. The MQTT packet cap is 768 KiB. An invalid JPEG falls back to text. Notices received while the screen is off are skipped, and turning the screen off closes open notices and their video.
 
-You need a JDK 17 and the Android SDK build-tools + `platforms/android-34`. The scripts
-expect them under `tools/jdk` and `tools/sdk` at the repo root (adjust paths inside the
-scripts if yours differ), plus a `debug.keystore` for signing.
+The non-retained `notice_status` topic reports `event_id`, `kind`, and `status`, with an optional fixed `reason`. Statuses are `window_attached`, `first_frame`, `skipped`, `closed`, and `media_error`. `first_frame` comes from the device’s native video rendering callback. `window_attached` also covers updates to the attached window for the same event.
 
-```powershell
-# TV build (targetSdk 22 — installs on old Android TV)
-./build.ps1
+## Build and sign on Linux
 
-# Phone build (targetSdk 33, cleartext enabled)
-./build-phone.ps1
+Use JDK 17, Android SDK Platform 34, and Android Build Tools 34.0.0. Set `JAVA_HOME` if JDK 17 is not first on `PATH`. Keep the signing keystore outside the checkout and reuse it for upgrades.
+
+```bash
+keytool -genkeypair -storetype PKCS12 -keyalg RSA -keysize 3072 -validity 10000 \
+  -dname 'CN=CamOverlay Intercom' -alias camoverlay-intercom -keystore "$HOME/camoverlay-intercom.p12"
+export CAMOVERLAY_KEYSTORE="$HOME/camoverlay-intercom.p12"
+read -rsp 'Signing password: ' CAMOVERLAY_KS_PASS
+printf '\n'
+export CAMOVERLAY_KS_PASS
+./android/build.sh
+unset CAMOVERLAY_KS_PASS
 ```
 
-Each script runs `javac` → `d8` → `aapt2 link` (manifest only, no resource
-compilation — the UI is built in code) → `aapt add classes.dex` → `zipalign` →
-`apksigner`, producing a signed APK.
+`build.sh` accepts an optional output APK path and defaults to `android/build/camoverlay-intercom.apk`. It verifies the signature, ZIP alignment, application ID, and effective Android SDK versions of 17 (min) and 30 (target). To use a nonstandard SDK layout, set `CAMOVERLAY_ANDROID_JAR` and `CAMOVERLAY_BUILD_TOOLS`.
 
-## Manifests
+The PowerShell entry points in this directory use the corresponding SDK/JDK environment variables and an external signing key. The TV entry point uses `AndroidManifest.xml`; the phone entry point uses `AndroidManifest.phone.xml`.
 
-- `AndroidManifest.xml` — TV build (adds LEANBACK launcher).
-- `AndroidManifest.phone.xml` — phone build (adds `POST_NOTIFICATIONS`,
-  `usesCleartextTraffic`).
+## Host checks
 
-## Permissions
-
-- **Display over other apps** (`SYSTEM_ALERT_WINDOW`) — required for PiP and for
-  launching the fullscreen view from the background.
-- **Notifications** (Android 13+) — for the foreground-service notification.
-- **Ignore battery optimizations** — to keep the service alive.
-- **Receive boot completed** — autostart.
+Run `./android/tests/run.sh` with `CAMOVERLAY_JSON_JAR` pointing to an Android `org.json` JVM implementation, such as `com.vaadin.external.google.android:android-json:0.0.20131108.vaadin1`. Set the SDK path as for the build. These checks cover MQTT framing, retain delivery, reconnect, notice validation, and event ordering. Check overlay permission, physical visibility, JPEG rendering with Android's decoder, HLS playback, and screen-off behavior on the TV.

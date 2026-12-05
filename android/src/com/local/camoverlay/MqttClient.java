@@ -1,261 +1,294 @@
 package com.local.camoverlay;
 
+import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
-import java.io.ByteArrayOutputStream;
+import java.nio.charset.Charset;
+import java.util.concurrent.TimeUnit;
 
-/**
- * Minimal MQTT 3.1.1 client (QoS 0 only), no external dependencies.
- * Runs its own thread: connects, subscribes, dispatches PUBLISH messages,
- * keeps the connection alive with PINGREQ, and reconnects with backoff.
- * Supports a retained Last-Will so the broker marks us offline if we drop.
- */
+/** MQTT 3.1.1 clean sessions, QoS 0 subscriptions and a retained availability Last Will. */
 public class MqttClient {
+  static final int MAX_PACKET_BYTES = 768 * 1024;
+  private static final Charset UTF_8 = Charset.forName("UTF-8");
+  private static final long IO_TIMEOUT_MS = 15_000L;
+  private static final int KEEP_ALIVE_SECONDS = 60;
 
-    public interface Listener {
-        void onConnected();
-        void onMessage(String topic, String payload);
-        void onDisconnected(String reason);
-    }
+  public interface Listener {
+    void onConnected();
+    void onMessage(String topic, String payload, boolean retained);
+    void onDisconnected(String reason);
+  }
 
-    private final String host;
-    private final int port;
-    private final String clientId;
-    private final String user;
-    private final String pass;
-    private final String subTopic;
-    private final String willTopic;
-    private final String willPayload;
-    private final Listener listener;
-    private final int keepAlive = 60;
+  private final String host, clientId, user, pass, subTopic, willTopic, willPayload;
+  private final int port;
+  private final Listener listener;
+  private final Object writes = new Object();
+  private volatile boolean running, connected;
+  private volatile Socket socket;
+  private Thread thread;
 
-    private volatile boolean running = false;
-    private volatile boolean connected = false;
-    private Thread thread;
-    private Socket socket;
-    private OutputStream out;
-    private InputStream in;
-    private long lastPing = 0;
+  public MqttClient(String host, int port, String clientId, String user, String pass,
+                    String subTopic, String willTopic, String willPayload, Listener listener) {
+    this.host = host;
+    this.port = port;
+    this.clientId = clientId;
+    this.user = user;
+    this.pass = pass;
+    this.subTopic = subTopic;
+    this.willTopic = willTopic;
+    this.willPayload = willPayload;
+    this.listener = listener;
+  }
 
-    public MqttClient(String host, int port, String clientId, String user, String pass,
-                      String subTopic, String willTopic, String willPayload, Listener l) {
-        this.host = host;
-        this.port = port;
-        this.clientId = clientId;
-        this.user = user;
-        this.pass = pass;
-        this.subTopic = subTopic;
-        this.willTopic = willTopic;
-        this.willPayload = willPayload;
-        this.listener = l;
-    }
+  public boolean isConnected() { return connected; }
 
-    public boolean isConnected() { return connected; }
+  public synchronized void start() {
+    if (thread != null) return;
+    running = true;
+    thread = new Thread(this::loop, "mqtt");
+    thread.setDaemon(true);
+    thread.start();
+  }
 
-    public void start() {
-        if (running) return;
-        running = true;
-        thread = new Thread(new Runnable() { public void run() { loop(); } }, "mqtt");
-        thread.setDaemon(true);
-        thread.start();
-    }
+  public synchronized void stop() {
+    running = false;
+    connected = false;
+    close(socket);
+    if (thread != null) thread.interrupt();
+  }
 
-    public void stop() {
-        running = false;
-        closeSocket();
-        if (thread != null) { thread.interrupt(); thread = null; }
-    }
-
-    private void loop() {
-        int backoff = 1000;
-        while (running) {
-            try {
-                connect();
-                backoff = 1000;
-                // publish retained availability "online"
-                publish(willTopic, "online", true);
-                subscribe(subTopic);
-                connected = true;
-                if (listener != null) listener.onConnected();
-                lastPing = System.currentTimeMillis();
-                readLoop();
-            } catch (Throwable t) {
-                connected = false;
-                if (listener != null) listener.onDisconnected(String.valueOf(t.getMessage()));
-            } finally {
-                connected = false;
-                closeSocket();
-            }
-            if (!running) break;
-            try { Thread.sleep(backoff); } catch (InterruptedException e) { break; }
-            backoff = Math.min(backoff * 2, 30000);
+  private void loop() {
+    int backoff = 1000;
+    try {
+      while (running) {
+        try (Socket connection = new Socket()) {
+          socket = connection;
+          if (!running) break;
+          connection.connect(new InetSocketAddress(host, port), 10_000);
+          connection.setSoTimeout(1000);
+          connection.setTcpNoDelay(true);
+          InputStream in = connection.getInputStream();
+          handshake(connection, in);
+          backoff = 1000;
+          if (hasText(willTopic)) writePublish(connection, willTopic, "online", true);
+          if (!running) break;
+          connected = true;
+          if (listener != null) listener.onConnected();
+          readLoop(connection, in);
+        } catch (IOException | RuntimeException error) {
+          connected = false;
+          if (running && listener != null) {
+            String reason = error instanceof ProtocolException ? error.getMessage() : "MQTT connection lost";
+            listener.onDisconnected(reason);
+          }
+        } finally {
+          connected = false;
+          socket = null;
         }
+        if (!running) break;
+        try { Thread.sleep(backoff); } catch (InterruptedException stopped) { break; }
+        backoff = Math.min(backoff * 2, 30_000);
+      }
+    } finally {
+      synchronized (this) {
+        thread = null;
+      }
     }
+  }
 
-    private void connect() throws Exception {
-        Socket s = new Socket();
-        s.connect(new InetSocketAddress(host, port), 10000);
-        s.setSoTimeout(1000);
-        s.setTcpNoDelay(true);
-        out = s.getOutputStream();
-        in = s.getInputStream();
-        socket = s;
-
-        ByteArrayOutputStream vh = new ByteArrayOutputStream();
-        writeString(vh, "MQTT");
-        vh.write(4); // protocol level 3.1.1
-        int flags = 0x02; // clean session
-        boolean hasUser = user != null && user.length() > 0;
-        boolean hasPass = pass != null && pass.length() > 0;
-        boolean hasWill = willTopic != null && willTopic.length() > 0;
-        if (hasUser) flags |= 0x80;
-        if (hasPass) flags |= 0x40;
-        if (hasWill) { flags |= 0x04; flags |= 0x20; } // will + will-retain, QoS 0
-        vh.write(flags);
-        vh.write((keepAlive >> 8) & 0xFF);
-        vh.write(keepAlive & 0xFF);
-
-        ByteArrayOutputStream pl = new ByteArrayOutputStream();
-        writeString(pl, clientId);
-        if (hasWill) { writeString(pl, willTopic); writeString(pl, "offline"); }
-        if (hasUser) writeString(pl, user);
-        if (hasPass) writeString(pl, pass);
-
-        ByteArrayOutputStream pkt = new ByteArrayOutputStream();
-        pkt.write(0x10);
-        writeRemaining(pkt, vh.size() + pl.size());
-        vh.writeTo(pkt);
-        pl.writeTo(pkt);
-        out.write(pkt.toByteArray());
-        out.flush();
-
-        // read CONNACK
-        int type = readByteBlocking();
-        if (type != 0x20) throw new Exception("expected CONNACK, got " + type);
-        int rl = readRemainingLength();
-        byte[] body = readN(rl);
-        if (body.length < 2 || body[1] != 0) throw new Exception("CONNECT refused rc=" + (body.length >= 2 ? body[1] : -1));
+  private void handshake(Socket connection, InputStream in) throws IOException {
+    ByteArrayOutputStream connect = new ByteArrayOutputStream();
+    writeString(connect, "MQTT");
+    connect.write(4); // MQTT 3.1.1
+    int flags = 0x02; // Clean session, including on reconnect.
+    boolean hasPass = hasText(pass);
+    boolean hasUser = hasText(user) || hasPass;
+    boolean hasWill = hasText(willTopic);
+    if (hasUser) flags |= 0x80;
+    if (hasPass) flags |= 0x40;
+    if (hasWill) flags |= 0x24; // Will Flag + Will Retain, Will QoS 0.
+    connect.write(flags);
+    connect.write(0);
+    connect.write(KEEP_ALIVE_SECONDS);
+    writeString(connect, clientId);
+    if (hasWill) {
+      writeString(connect, willTopic);
+      writeString(connect, willPayload);
     }
+    if (hasUser) writeString(connect, user != null ? user : "");
+    if (hasPass) writeString(connect, pass);
+    send(connection, 0x10, connect);
 
-    private void subscribe(String topic) throws Exception {
-        ByteArrayOutputStream body = new ByteArrayOutputStream();
-        body.write(0x00); body.write(0x01); // packet id = 1
-        writeString(body, topic);
-        body.write(0x00); // QoS 0
-        ByteArrayOutputStream pkt = new ByteArrayOutputStream();
-        pkt.write(0x82);
-        writeRemaining(pkt, body.size());
-        body.writeTo(pkt);
-        out.write(pkt.toByteArray());
-        out.flush();
+    long deadline = monotonicMs() + IO_TIMEOUT_MS;
+    if (readByte(in, deadline) != 0x20 || readRemainingLength(in, deadline) != 2) {
+      throw new ProtocolException("invalid MQTT CONNACK");
     }
+    byte[] connack = readBody(in, 2, deadline);
+    if (connack[0] != 0 || connack[1] != 0) throw new ProtocolException("MQTT CONNECT refused");
 
-    public synchronized void publish(String topic, String payload, boolean retain) {
-        try {
-            if (out == null) return;
-            ByteArrayOutputStream body = new ByteArrayOutputStream();
-            writeString(body, topic);
-            byte[] pb = payload.getBytes("UTF-8");
-            body.write(pb);
-            ByteArrayOutputStream pkt = new ByteArrayOutputStream();
-            pkt.write(0x30 | (retain ? 0x01 : 0x00));
-            writeRemaining(pkt, body.size());
-            body.writeTo(pkt);
-            out.write(pkt.toByteArray());
-            out.flush();
-        } catch (Throwable ignored) {}
+    ByteArrayOutputStream subscribe = new ByteArrayOutputStream();
+    subscribe.write(0);
+    subscribe.write(1); // Packet ID 1.
+    writeString(subscribe, subTopic);
+    subscribe.write(0); // QoS 0.
+    send(connection, 0x82, subscribe);
+    deadline = monotonicMs() + IO_TIMEOUT_MS;
+    while (true) {
+      int type = readByte(in, deadline);
+      int length = readRemainingLength(in, deadline);
+      if ((type & 0xF0) == 0x30) {
+        // MQTT permits retained PUBLISH before the matching SUBACK.
+        readPublish(in, type, length, deadline);
+        continue;
+      }
+      if (type != 0x90 || length != 3) throw new ProtocolException("invalid MQTT SUBACK");
+      byte[] suback = readBody(in, 3, deadline);
+      if (suback[0] != 0 || suback[1] != 1 || suback[2] != 0) {
+        throw new ProtocolException("MQTT subscription refused");
+      }
+      return;
     }
+  }
 
-    private void readLoop() throws Exception {
-        while (running) {
-            // keepalive ping
-            long now = System.currentTimeMillis();
-            if (now - lastPing > keepAlive * 1000L / 2) {
-                ping();
-                lastPing = now;
-            }
-            int first;
-            try {
-                first = in.read();
-            } catch (SocketTimeoutException te) {
-                continue;
-            }
-            if (first < 0) throw new Exception("stream closed");
-            int type = first & 0xF0;
-            int rl = readRemainingLength();
-            byte[] body = readN(rl);
-            if (type == 0x30) { // PUBLISH (QoS 0)
-                int tl = ((body[0] & 0xFF) << 8) | (body[1] & 0xFF);
-                String topic = new String(body, 2, tl, "UTF-8");
-                String payload = new String(body, 2 + tl, body.length - 2 - tl, "UTF-8");
-                if (listener != null) listener.onMessage(topic, payload);
-            }
-            // PINGRESP / SUBACK / others: ignore
-        }
+  public void publish(String topic, String payload, boolean retain) {
+    Socket connection = socket;
+    if (!connected || connection == null) return;
+    try {
+      writePublish(connection, topic, payload, retain);
+    } catch (IOException error) {
+      close(connection);
     }
+  }
 
-    private void ping() throws Exception {
-        out.write(new byte[]{(byte) 0xC0, 0x00});
-        out.flush();
+  private void writePublish(Socket connection, String topic, String payload, boolean retain)
+      throws IOException {
+    ByteArrayOutputStream contents = new ByteArrayOutputStream();
+    writeString(contents, topic);
+    contents.write(payload.getBytes(UTF_8));
+    send(connection, retain ? 0x31 : 0x30, contents);
+  }
+
+  private void readLoop(Socket connection, InputStream in) throws IOException {
+    long nextPing = monotonicMs() + KEEP_ALIVE_SECONDS * 500L;
+    boolean awaitingPong = false;
+    while (running) {
+      if (monotonicMs() >= nextPing) {
+        if (awaitingPong) throw new ProtocolException("MQTT ping timeout");
+        send(connection, 0xC0, new ByteArrayOutputStream());
+        awaitingPong = true;
+        nextPing = monotonicMs() + KEEP_ALIVE_SECONDS * 500L;
+      }
+      int type;
+      try {
+        type = in.read();
+      } catch (SocketTimeoutException idle) {
+        continue;
+      }
+      if (type < 0) throw new EOFException();
+      long deadline = monotonicMs() + IO_TIMEOUT_MS;
+      int length = readRemainingLength(in, deadline);
+      if ((type & 0xF0) == 0x30) {
+        readPublish(in, type, length, deadline);
+      } else if (type == 0xD0 && length == 0 && awaitingPong) {
+        awaitingPong = false;
+      } else {
+        throw new ProtocolException("unexpected MQTT packet");
+      }
     }
+  }
 
-    private int readByteBlocking() throws Exception {
-        while (running) {
-            try {
-                int b = in.read();
-                if (b < 0) throw new Exception("closed");
-                return b;
-            } catch (SocketTimeoutException te) { /* retry */ }
-        }
-        throw new Exception("stopped");
+  private void readPublish(InputStream in, int type, int length, long deadline) throws IOException {
+    // QoS 0 has no packet ID and DUP must be unset.
+    if ((type & 0x0E) != 0 || length < 3) throw new ProtocolException("invalid MQTT PUBLISH");
+    int topicLength = (readByte(in, deadline) << 8) | readByte(in, deadline);
+    if (topicLength == 0 || topicLength > length - 2) {
+      throw new ProtocolException("invalid MQTT topic length");
     }
+    String topic = new String(readBody(in, topicLength, deadline), UTF_8);
+    byte[] payload = readBody(in, length - 2 - topicLength, deadline);
+    if (running && listener != null && subTopic.equals(topic)) {
+      listener.onMessage(topic, new String(payload, UTF_8), (type & 1) != 0);
+    }
+  }
 
-    private int readRemainingLength() throws Exception {
-        int multiplier = 1, value = 0, digit;
-        do {
-            digit = readByteBlocking();
-            value += (digit & 0x7F) * multiplier;
-            multiplier *= 128;
-        } while ((digit & 0x80) != 0);
+  private int readRemainingLength(InputStream in, long deadline) throws IOException {
+    int value = 0;
+    for (int i = 0; i < 4; i++) {
+      int digit = readByte(in, deadline);
+      value |= (digit & 0x7F) << (7 * i);
+      if (value > MAX_PACKET_BYTES - (2 + i)) throw new ProtocolException("MQTT packet too large");
+      if ((digit & 0x80) == 0) {
+        if (i > 0 && digit == 0) throw new ProtocolException("invalid MQTT remaining length");
         return value;
+      }
     }
+    throw new ProtocolException("invalid MQTT remaining length");
+  }
 
-    private byte[] readN(int n) throws Exception {
-        byte[] buf = new byte[n];
-        int off = 0;
-        while (off < n) {
-            int r;
-            try { r = in.read(buf, off, n - off); }
-            catch (SocketTimeoutException te) { continue; }
-            if (r < 0) throw new Exception("closed mid-packet");
-            off += r;
-        }
-        return buf;
+  private int readByte(InputStream in, long deadline) throws IOException {
+    while (running && monotonicMs() < deadline) {
+      try {
+        int value = in.read();
+        if (value < 0) throw new EOFException();
+        return value;
+      } catch (SocketTimeoutException partial) { }
     }
+    throw new SocketTimeoutException();
+  }
 
-    private static void writeString(ByteArrayOutputStream o, String s) {
-        try {
-            byte[] b = s.getBytes("UTF-8");
-            o.write((b.length >> 8) & 0xFF);
-            o.write(b.length & 0xFF);
-            o.write(b);
-        } catch (Exception ignored) {}
+  private byte[] readBody(InputStream in, int size, long deadline) throws IOException {
+    byte[] data = new byte[size];
+    int offset = 0;
+    while (offset < size) {
+      if (!running || monotonicMs() >= deadline) throw new SocketTimeoutException();
+      try {
+        int bytes = in.read(data, offset, size - offset);
+        if (bytes < 0) throw new EOFException();
+        offset += bytes;
+      } catch (SocketTimeoutException partial) { }
     }
+    return data;
+  }
 
-    private static void writeRemaining(ByteArrayOutputStream o, int len) {
-        do {
-            int d = len % 128;
-            len /= 128;
-            if (len > 0) d |= 0x80;
-            o.write(d);
-        } while (len > 0);
+  private void send(Socket connection, int header, ByteArrayOutputStream contents) throws IOException {
+    ByteArrayOutputStream packet = new ByteArrayOutputStream();
+    packet.write(header);
+    int remaining = contents.size();
+    do {
+      int digit = remaining & 0x7F;
+      remaining >>>= 7;
+      packet.write(remaining == 0 ? digit : digit | 0x80);
+    } while (remaining > 0);
+    contents.writeTo(packet);
+    synchronized (writes) {
+      OutputStream out = connection.getOutputStream();
+      packet.writeTo(out);
+      out.flush();
     }
+  }
 
-    private void closeSocket() {
-        try { if (socket != null) socket.close(); } catch (Throwable ignored) {}
-        socket = null; out = null; in = null;
-    }
+  private static void writeString(ByteArrayOutputStream out, String text) throws IOException {
+    byte[] utf8 = text.getBytes(UTF_8);
+    if (utf8.length > 65_535) throw new ProtocolException("MQTT field too long");
+    out.write(utf8.length >>> 8);
+    out.write(utf8.length & 0xFF);
+    out.write(utf8);
+  }
+
+  private static boolean hasText(String value) { return value != null && !value.isEmpty(); }
+
+  private static long monotonicMs() { return TimeUnit.NANOSECONDS.toMillis(System.nanoTime()); }
+
+  private static void close(Socket connection) {
+    if (connection != null) try { connection.close(); } catch (IOException ignored) { }
+  }
+
+  private static final class ProtocolException extends IOException {
+    ProtocolException(String message) { super(message); }
+  }
 }
