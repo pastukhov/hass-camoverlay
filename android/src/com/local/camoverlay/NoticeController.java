@@ -4,6 +4,7 @@ import android.graphics.Bitmap;
 import android.os.Handler;
 import android.os.SystemClock;
 
+import java.net.URI;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -36,6 +37,7 @@ final class NoticeController {
   private final AtomicReference<Decoded> decoded = new AtomicReference<>();
   private final Runnable applyImage = this::applyImage;
   private NoticeOverlay overlay;
+  private URI activeVideoOrigin;
   private Runnable timer;
   private volatile boolean destroyed;
 
@@ -50,7 +52,7 @@ final class NoticeController {
   }
 
   void receive(NoticeCommand.Parsed parsed, long absoluteDeadline, long displayDeadline,
-               boolean screenOn, boolean permission) {
+               boolean screenOn, boolean permission, URI originSnapshot) {
     NoticeCommand command = parsed.command;
     long elapsed = SystemClock.elapsedRealtime();
     NoticeTimeline.Window previous = timeline.current();
@@ -77,7 +79,10 @@ final class NoticeController {
     status.publish(command, "window_attached", null);
     if (window.primary != previousStage) scheduleClose(window);
     if (command.isResult()) decode(window, command, parsed.image);
-    if (command.isVideo()) play(window, command);
+    if (command.isVideo()) {
+      activeVideoOrigin = originSnapshot;
+      play(window, command);
+    }
   }
 
   private void play(NoticeTimeline.Window window, NoticeCommand command) {
@@ -153,7 +158,12 @@ final class NoticeController {
     clearView(timeline.close());
   }
 
+  void closeUntrustedVideo(URI currentOrigin) {
+    if (activeVideoOrigin != null && activeVideoOrigin != currentOrigin) close();
+  }
+
   private void clearView(NoticeTimeline.Window old) {
+    activeVideoOrigin = null;
     if (timer != null) {
       main.removeCallbacks(timer);
       timer = null;

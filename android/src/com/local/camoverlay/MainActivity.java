@@ -40,7 +40,7 @@ public class MainActivity extends Activity {
     private Theme th;
     private boolean tv;
 
-    private EditText edHost, edPort, edUser, edPass, edDevice, edUrl, edHlsOrigin;
+    private EditText edHost, edPort, edUser, edPass, edDevice, edUrl;
     private Switch swAutostart;
     private Button toggleBtn;
     private TextView stService, stMqtt, stOverlay, stNotif, stBattery, diag;
@@ -116,9 +116,6 @@ public class MainActivity extends Activity {
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
         edDevice = field(cfg, "Имя устройства (топик)", prefs.device(), InputType.TYPE_CLASS_TEXT);
         edUrl = field(cfg, "URL камеры", prefs.url(), InputType.TYPE_CLASS_TEXT);
-        edHlsOrigin = field(cfg, "Адрес HLS-сервера домофона", prefs.hlsOrigin(),
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        cfg.addView(hint("Укажите схему, адрес и порт. Пустое поле оставляет только текст и фото."));
 
         cfg.addView(switchRow());
         cfg.addView(filledButton("Сохранить и перезапустить", new View.OnClickListener() {
@@ -196,16 +193,10 @@ public class MainActivity extends Activity {
         try { port = Integer.parseInt(edPort.getText().toString().trim()); } catch (Exception ignored) {}
         String dev = edDevice.getText().toString().trim();
         if (dev.length() == 0) dev = tv ? "tv" : "phone";
-        String hlsOrigin = edHlsOrigin.getText().toString().trim();
-        if (!hlsOrigin.isEmpty() && NoticeCommand.origin(hlsOrigin) == null) {
-            edHlsOrigin.setError("Введите адрес в формате http://сервер:порт");
-            edHlsOrigin.requestFocus();
-            return;
-        }
         prefs.save(
                 edHost.getText().toString().trim(), port,
                 edUser.getText().toString().trim(), edPass.getText().toString(),
-                dev, edUrl.getText().toString().trim(), hlsOrigin, swAutostart.isChecked());
+                dev, edUrl.getText().toString().trim(), swAutostart.isChecked());
         // restart service to pick up new config
         Intent svc = new Intent(this, ControlService.class);
         stopService(svc);

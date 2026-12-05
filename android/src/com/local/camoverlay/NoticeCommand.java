@@ -95,15 +95,18 @@ final class NoticeCommand {
 
   private static boolean trustedVideo(String url, URI origin) {
     URI stream = httpUri(url);
-    return origin != null && stream != null
-        && origin.getScheme().equalsIgnoreCase(stream.getScheme())
-        && origin.getHost().equalsIgnoreCase(stream.getHost())
-        && port(origin) == port(stream)
-        && HLS_PATH.matcher(stream.getRawPath()).matches();
+    return sameOrigin(origin, stream) && HLS_PATH.matcher(stream.getRawPath()).matches();
+  }
+
+  static boolean sameOrigin(URI left, URI right) {
+    return left != null && right != null
+        && left.getScheme().equalsIgnoreCase(right.getScheme())
+        && left.getHost().equalsIgnoreCase(right.getHost())
+        && port(left) == port(right);
   }
 
   private static URI httpUri(String value) {
-    if (value.length() > 1024) return null;
+    if (value.length() > HlsOrigin.MAX_BYTES) return null;
     try {
       URI uri = new URI(value);
       String scheme = uri.getScheme(), host = uri.getHost();

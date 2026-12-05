@@ -18,6 +18,7 @@ public final class NoticeTest {
     rejectExpiredRetainedAndWrongTypes();
     badJpegShowsText();
     rejectUntrustedVideoOrigin();
+    hlsOriginIsSameHostAndSessionScoped();
     duplicateDoesNotExtendWindow();
     oldTimerDoesNotCloseNewCall();
     mergeOnlySameEventAndAllowLostRing();
@@ -25,7 +26,7 @@ public final class NoticeTest {
     skipLateResultForSupersededCall();
     skipLateResultAfterSupersededCallDeadline();
     coalesceStopsWithoutReorderingNotices();
-    System.out.println("10 notice contract checks passed");
+    System.out.println("11 notice contract checks passed");
   }
 
   private static void rejectExpiredRetainedAndWrongTypes() throws Exception {
@@ -62,6 +63,33 @@ public final class NoticeTest {
     }
     check(NoticeCommand.origin("http://hls.example/path") == null, "origin has no server path");
     check(NoticeCommand.origin("ftp://hls.example") == null, "origin uses HTTP(S)");
+  }
+
+  private static void hlsOriginIsSameHostAndSessionScoped() throws Exception {
+    HlsOrigin trust = new HlsOrigin("HLS.EXAMPLE");
+    JSONObject video = json("video", "one", NOW, NOW + 30_000L, 30_000L);
+    check(trust.current() == null, "new session has no locally configured origin");
+    try {
+      NoticeCommand.parse(video, false, NOW, trust.current());
+      throw new AssertionError("video accepted without a retained origin");
+    } catch (JSONException expected) { }
+    check(trust.update(ORIGIN.toString()), "same broker host matches case insensitively");
+    URI first = trust.current();
+    check(STREAM.equals(NoticeCommand.parse(video, false, NOW, first).command.videoUrl),
+        "valid MQTT config enables trusted HLS video");
+    for (String invalid : Arrays.asList("http://other.example", "http://hls.example.evil.test:19846",
+        "http://hls.example:19846/cam", "http://hls.example:19846?x=1",
+        "http://user@hls.example:19846", "http://hls.example:19846#x", " " + ORIGIN)) {
+      check(trust.update(invalid) && trust.current() == null, "invalid origin revokes prior trust");
+      check(trust.update(ORIGIN.toString()), "a later valid update provisions again");
+    }
+    first = trust.current();
+    check(!trust.update("http://HLS.EXAMPLE:19846/") && trust.current() == first,
+        "equivalent origin does not invalidate active video");
+    check(trust.update("") && trust.current() == null, "empty MQTT payload clears trust");
+    check(trust.update(ORIGIN.toString()) && trust.current() != first, "replay creates a new trust snapshot");
+    check(trust.reset() && trust.current() == null, "disconnect clears prior broker session");
+    check(new HlsOrigin("::1").update("http://[::1]:19846"), "IPv6 literal matches its URI form");
   }
 
   private static void duplicateDoesNotExtendWindow() throws Exception {

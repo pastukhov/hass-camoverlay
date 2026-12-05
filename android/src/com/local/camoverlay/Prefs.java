@@ -15,7 +15,6 @@ public class Prefs {
     public static final String K_PASS = "broker_pass";
     public static final String K_DEVICE = "device_id";
     public static final String K_URL = "stream_url";
-    public static final String K_HLS_ORIGIN = "notice_hls_origin";
     public static final String K_AUTOSTART = "autostart";
 
     public static final int DEF_PORT = 1883;
@@ -25,6 +24,7 @@ public class Prefs {
 
     public Prefs(Context c) {
         sp = c.getSharedPreferences(FILE, Context.MODE_PRIVATE);
+        if (sp.contains("notice_hls_origin")) sp.edit().remove("notice_hls_origin").apply();
         isTv = c.getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK)
                 || c.getPackageManager().hasSystemFeature("android.software.leanback");
     }
@@ -36,7 +36,6 @@ public class Prefs {
     public String user()   { return sp.getString(K_USER, ""); }
     public String pass()   { return sp.getString(K_PASS, ""); }
     public String url()    { return sp.getString(K_URL, ""); }
-    public String hlsOrigin() { return sp.getString(K_HLS_ORIGIN, ""); }
     public boolean autostart() { return sp.getBoolean(K_AUTOSTART, true); }
 
     public String device() {
@@ -45,12 +44,13 @@ public class Prefs {
 
     public String baseTopic()  { return "camoverlay/" + device(); }
     public String cmdTopic()   { return baseTopic() + "/cmd"; }
+    public String hlsOriginTopic() { return baseTopic() + "/hls_origin"; }
     public String availTopic() { return baseTopic() + "/availability"; }
     public String stateTopic() { return baseTopic() + "/state"; }
     public String noticeStatusTopic() { return baseTopic() + "/notice_status"; }
 
     public void save(String host, int port, String user, String pass,
-                     String device, String url, String hlsOrigin, boolean autostart) {
+                     String device, String url, boolean autostart) {
         SharedPreferences.Editor e = sp.edit();
         e.putString(K_HOST, host);
         e.putInt(K_PORT, port);
@@ -58,7 +58,6 @@ public class Prefs {
         e.putString(K_PASS, pass);
         e.putString(K_DEVICE, device);
         e.putString(K_URL, url);
-        e.putString(K_HLS_ORIGIN, hlsOrigin);
         e.putBoolean(K_AUTOSTART, autostart);
         e.apply();
     }

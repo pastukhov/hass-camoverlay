@@ -60,11 +60,15 @@ public class ControlService extends Service {
     private final ThreadPoolExecutor outgoing = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(32), new ThreadPoolExecutor.DiscardPolicy());
     private NoticeController notices;
+    private HlsOrigin hlsOrigin;
     private OverlayService renderer;
     private DisplayManager displays;
     private boolean bound;
     private volatile boolean destroyed;
     private volatile long screenGeneration;
+    private final Runnable revalidateVideo = () -> {
+        if (!destroyed) notices.closeUntrustedVideo(hlsOrigin.current());
+    };
 
     private final ServiceConnection overlayConnection = new ServiceConnection() {
         @Override public void onServiceConnected(ComponentName name, IBinder binder) {
@@ -199,11 +203,12 @@ public class ControlService extends Service {
             return;
         }
         final String topic = prefs.cmdTopic();
-        final URI hlsOrigin = NoticeCommand.origin(prefs.hlsOrigin());
+        final String originTopic = prefs.hlsOriginTopic();
+        hlsOrigin = new HlsOrigin(prefs.host());
         String clientId = "camoverlay-" + prefs.device() + "-" + (System.currentTimeMillis() % 100000);
         mqtt = new MqttClient(
                 prefs.host(), prefs.port(), clientId, prefs.user(), prefs.pass(),
-                topic, prefs.availTopic(), "offline",
+                topic, originTopic, prefs.availTopic(), "offline",
                 new MqttClient.Listener() {
                     public void onConnected() {
                         if (destroyed) return;
@@ -211,21 +216,31 @@ public class ControlService extends Service {
                         LAST_ERROR = "-";
                     }
                     public void onMessage(String receivedTopic, String payload, boolean retained) {
-                        if (!destroyed && topic.equals(receivedTopic)) {
-                            handleCommand(payload, retained, hlsOrigin);
+                        if (destroyed) return;
+                        if (originTopic.equals(receivedTopic)) {
+                            // Brokers clear the RETAIN flag for normal live delivery of retained updates.
+                            if (hlsOrigin.update(payload)) revalidateVideo();
+                        } else if (topic.equals(receivedTopic)) {
+                            handleCommand(payload, retained, hlsOrigin.current());
                         }
                     }
                     public void onDisconnected(String reason) {
                         if (destroyed) return;
                         MQTT_CONNECTED = false;
+                        if (hlsOrigin.reset()) revalidateVideo();
                         LAST_ERROR = reason;
                     }
                 });
         mqtt.start();
     }
 
+    private void revalidateVideo() {
+        main.removeCallbacks(revalidateVideo);
+        main.post(revalidateVideo);
+    }
+
     /** Runs on the MQTT reader thread. Only validated notice metadata and bounded images reach main. */
-    private void handleCommand(String payload, boolean retained, URI hlsOrigin) {
+    private void handleCommand(String payload, boolean retained, URI originSnapshot) {
         long now = System.currentTimeMillis();
         long elapsed = SystemClock.elapsedRealtime();
         long generation = screenGeneration;
@@ -245,17 +260,21 @@ public class ControlService extends Service {
                 action = json.optString("action", "");
                 if ("notify".equals(action)) {
                     LAST_CMD = "notify";
-                    NoticeCommand.Parsed parsed = NoticeCommand.parse(json, retained, now, hlsOrigin);
+                    NoticeCommand.Parsed parsed = NoticeCommand.parse(json, retained, now, originSnapshot);
                     LAST_CMD = "notify " + parsed.command.kind;
                     long absoluteDeadline = elapsed + (parsed.command.expiresAt - now);
                     long displayDeadline = Math.min(absoluteDeadline, elapsed + parsed.command.duration);
                     boolean screenAtReceipt = OverlayService.screenOn(this);
                     boolean admitted = commands.submit(() -> {
                         if (destroyed) return;
+                        if (parsed.command.isVideo() && originSnapshot != hlsOrigin.current()) {
+                            publishNoticeStatus(parsed.command, "skipped", "hls_origin_changed");
+                            return;
+                        }
                         boolean screenOn = screenAtReceipt && generation == screenGeneration
                                 && OverlayService.screenOn(this);
                         notices.receive(parsed, absoluteDeadline, displayDeadline, screenOn,
-                                OverlayService.hasPermission(this));
+                                OverlayService.hasPermission(this), originSnapshot);
                     });
                     if (!admitted) publishNoticeStatus(parsed.command, "skipped", "queue_full");
                     return;

@@ -24,7 +24,7 @@ public class MqttClient {
     void onDisconnected(String reason);
   }
 
-  private final String host, clientId, user, pass, subTopic, willTopic, willPayload;
+  private final String host, clientId, user, pass, subTopic, configTopic, willTopic, willPayload;
   private final int port;
   private final Listener listener;
   private final Object writes = new Object();
@@ -33,13 +33,15 @@ public class MqttClient {
   private Thread thread;
 
   public MqttClient(String host, int port, String clientId, String user, String pass,
-                    String subTopic, String willTopic, String willPayload, Listener listener) {
+                    String subTopic, String configTopic, String willTopic, String willPayload,
+                    Listener listener) {
     this.host = host;
     this.port = port;
     this.clientId = clientId;
     this.user = user;
     this.pass = pass;
     this.subTopic = subTopic;
+    this.configTopic = configTopic;
     this.willTopic = willTopic;
     this.willPayload = willPayload;
     this.listener = listener;
@@ -131,13 +133,21 @@ public class MqttClient {
     byte[] connack = readBody(in, 2, deadline);
     if (connack[0] != 0 || connack[1] != 0) throw new ProtocolException("MQTT CONNECT refused");
 
+    // Give the broker the opportunity to replay HLS configuration before accepting commands.
+    // Missing retained data is allowed: text and photos work while video awaits a valid origin.
+    subscribe(connection, in, configTopic, 1, true);
+    subscribe(connection, in, subTopic, 2, false);
+  }
+
+  private void subscribe(Socket connection, InputStream in, String topic, int packetId,
+                         boolean optional) throws IOException {
     ByteArrayOutputStream subscribe = new ByteArrayOutputStream();
     subscribe.write(0);
-    subscribe.write(1); // Packet ID 1.
-    writeString(subscribe, subTopic);
+    subscribe.write(packetId);
+    writeString(subscribe, topic);
     subscribe.write(0); // QoS 0.
     send(connection, 0x82, subscribe);
-    deadline = monotonicMs() + IO_TIMEOUT_MS;
+    long deadline = monotonicMs() + IO_TIMEOUT_MS;
     while (true) {
       int type = readByte(in, deadline);
       int length = readRemainingLength(in, deadline);
@@ -148,10 +158,11 @@ public class MqttClient {
       }
       if (type != 0x90 || length != 3) throw new ProtocolException("invalid MQTT SUBACK");
       byte[] suback = readBody(in, 3, deadline);
-      if (suback[0] != 0 || suback[1] != 1 || suback[2] != 0) {
-        throw new ProtocolException("MQTT subscription refused");
+      if (suback[0] != 0 || suback[1] != packetId) {
+        throw new ProtocolException("invalid MQTT SUBACK packet ID");
       }
-      return;
+      if (suback[2] == 0 || (optional && suback[2] == (byte) 0x80)) return;
+      throw new ProtocolException("MQTT subscription refused");
     }
   }
 
@@ -210,9 +221,18 @@ public class MqttClient {
       throw new ProtocolException("invalid MQTT topic length");
     }
     String topic = new String(readBody(in, topicLength, deadline), UTF_8);
-    byte[] payload = readBody(in, length - 2 - topicLength, deadline);
-    if (running && listener != null && subTopic.equals(topic)) {
-      listener.onMessage(topic, new String(payload, UTF_8), (type & 1) != 0);
+    int payloadLength = length - 2 - topicLength;
+    boolean config = configTopic.equals(topic);
+    boolean retained = (type & 1) != 0;
+    if (config && payloadLength > HlsOrigin.MAX_BYTES) {
+      // Do not allocate an oversized config. Revoke trust just as for an empty publication.
+      if (running && listener != null) listener.onMessage(topic, "", retained);
+      discardBody(in, payloadLength, deadline);
+    } else if (config || subTopic.equals(topic)) {
+      byte[] payload = readBody(in, payloadLength, deadline);
+      if (running && listener != null) listener.onMessage(topic, new String(payload, UTF_8), retained);
+    } else {
+      discardBody(in, payloadLength, deadline);
     }
   }
 
@@ -243,6 +263,20 @@ public class MqttClient {
 
   private byte[] readBody(InputStream in, int size, long deadline) throws IOException {
     byte[] data = new byte[size];
+    readFully(in, data, size, deadline);
+    return data;
+  }
+
+  private void discardBody(InputStream in, int size, long deadline) throws IOException {
+    byte[] chunk = new byte[Math.min(size, 1024)];
+    while (size > 0) {
+      int count = Math.min(size, chunk.length);
+      readFully(in, chunk, count, deadline);
+      size -= count;
+    }
+  }
+
+  private void readFully(InputStream in, byte[] data, int size, long deadline) throws IOException {
     int offset = 0;
     while (offset < size) {
       if (!running || monotonicMs() >= deadline) throw new SocketTimeoutException();
@@ -252,7 +286,6 @@ public class MqttClient {
         offset += bytes;
       } catch (SocketTimeoutException partial) { }
     }
-    return data;
   }
 
   private void send(Socket connection, int header, ByteArrayOutputStream contents) throws IOException {
