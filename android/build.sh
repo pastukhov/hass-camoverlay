@@ -12,6 +12,12 @@ if (( $# > 1 )); then
   exit 2
 fi
 output=${1:-"$app_dir/build/camoverlay-intercom.apk"}
+version_args=()
+if [[ -n ${CAMOVERLAY_RELEASE_TAG:-} ]]; then
+  version=$("$app_dir/../release/version.sh" "$CAMOVERLAY_RELEASE_TAG")
+  read -r version_name version_code <<<"$version"
+  version_args=(--replace-version --version-name "$version_name" --version-code "$version_code")
+fi
 if ! "$unsigned"; then
   : "${CAMOVERLAY_KEYSTORE:?Set CAMOVERLAY_KEYSTORE to the private signing keystore path}"
   : "${CAMOVERLAY_KS_PASS:?Export CAMOVERLAY_KS_PASS for the signing keystore}"
@@ -58,7 +64,7 @@ mapfile -d '' -t classes < <(find "$tmp/classes" -name '*.class' -print0 | LC_AL
 "$build_tools/d8" --release --min-api 17 --lib "$android_jar" --output "$tmp" "${classes[@]}" "$zxing_jar"
 "$build_tools/aapt2" compile --dir "$app_dir/res" -o "$tmp/resources.zip"
 "$build_tools/aapt2" link -I "$android_jar" --manifest "$app_dir/AndroidManifest.xml" -A "$app_dir/assets" \
-  --min-sdk-version 17 --target-sdk-version 30 -o "$tmp/base.apk" "$tmp/resources.zip"
+  "${version_args[@]}" --min-sdk-version 17 --target-sdk-version 30 -o "$tmp/base.apk" "$tmp/resources.zip"
 (cd "$tmp" && "$build_tools/aapt" add base.apk classes.dex >/dev/null)
 "$build_tools/zipalign" -f 4 "$tmp/base.apk" "$tmp/aligned.apk"
 result="$tmp/aligned.apk"

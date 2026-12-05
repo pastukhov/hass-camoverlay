@@ -1,13 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if (( $# != 3 )); then
-  echo "Usage: $0 <CI artifact directory> <reviewed commit SHA> <new output directory>" >&2
+if (( $# != 4 )); then
+  echo "Usage: $0 <CI artifact directory> <release tag> <reviewed commit SHA> <new output directory>" >&2
   exit 2
 fi
 artifact=$(cd -- "$1" && pwd)
-revision=$2
-output=$(realpath -m -- "$3")
+release_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+version=$("$release_dir/version.sh" "$2")
+read -r version_name version_code <<<"$version"
+revision=$3
+output=$(realpath -m -- "$4")
 sdk_dir=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}
 build_tools=${CAMOVERLAY_BUILD_TOOLS:-"$sdk_dir/build-tools/34.0.0"}
 
@@ -49,8 +52,9 @@ sign() {
   actual=$("$build_tools/apksigner" verify --print-certs "$out" |
     awk '/certificate SHA-256 digest:/ {print $NF}')
   meta=$("$build_tools/aapt" dump badging "$out")
-  if [[ $actual != "$cert" || $meta != "package: name='$package' "* ]]; then
-    echo "Unexpected package or signing certificate for $name." >&2
+  if [[ $actual != "$cert" ||
+        $meta != "package: name='$package' versionCode='$version_code' versionName='$version_name' "* ]]; then
+    echo "Unexpected package, release version, or signing certificate for $name." >&2
     exit 1
   fi
   "$build_tools/zipalign" -c 4 "$out"

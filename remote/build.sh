@@ -12,6 +12,12 @@ if (( $# > 1 )); then
   exit 2
 fi
 output=${1:-"$app_dir/build/camoverlay-remote.apk"}
+version_args=()
+if [[ -n ${CAMOVERLAY_RELEASE_TAG:-} ]]; then
+  version=$("$app_dir/../release/version.sh" "$CAMOVERLAY_RELEASE_TAG")
+  read -r version_name version_code <<<"$version"
+  version_args=(--replace-version --version-name "$version_name" --version-code "$version_code")
+fi
 if ! "$unsigned"; then
   : "${CAMOVERLAY_REMOTE_KEYSTORE:?Provide a private CamOverlay Remote signing keystore}"
   : "${CAMOVERLAY_REMOTE_KS_PASS:?Export its password for apksigner}"
@@ -48,7 +54,7 @@ mapfile -d '' -t sources < <(find "$app_dir/src" -name '*.java' -print0 | LC_ALL
 "$build_tools/d8" --min-api 26 --lib "$android_jar" --output "$tmp" "$tmp/remote.jar" "$remote_paho" "$remote_zxing"
 "$build_tools/aapt2" compile --dir "$app_dir/res" -o "$tmp/resources.zip"
 "$build_tools/aapt2" link -I "$android_jar" --manifest "$app_dir/AndroidManifest.xml" \
-  -A "$app_dir/assets" -o "$tmp/base.apk" "$tmp/resources.zip"
+  "${version_args[@]}" -A "$app_dir/assets" -o "$tmp/base.apk" "$tmp/resources.zip"
 paho_network_provider=META-INF/services/org.eclipse.paho.client.mqttv3.spi.NetworkModuleFactory
 (
   cd "$tmp"

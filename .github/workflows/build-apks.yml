@@ -33,7 +33,13 @@ jobs:
       - name: Test and build APKs for local release signing
         env:
           CAMOVERLAY_JSON_JAR: ${{ runner.temp }}/android-json.jar
+          CAMOVERLAY_RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: |
+          bash release/tests/version_smoke.sh
+          if [[ -n $CAMOVERLAY_RELEASE_TAG ]]; then
+            version=$(release/version.sh "$CAMOVERLAY_RELEASE_TAG")
+            read -r version_name version_code <<<"$version"
+          fi
           curl --fail --silent --show-error --location \
             https://repo.maven.apache.org/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/android-json-0.0.20131108.vaadin1.jar \
             --output "$CAMOVERLAY_JSON_JAR"
@@ -43,11 +49,20 @@ jobs:
           android/build.sh --unsigned "$RUNNER_TEMP/camoverlay-apks/CamOverlay-TV-unsigned.apk"
           remote/build.sh --unsigned "$RUNNER_TEMP/camoverlay-apks/CamOverlay-Remote-unsigned.apk"
           cd "$RUNNER_TEMP/camoverlay-apks"
+          if [[ -n $CAMOVERLAY_RELEASE_TAG ]]; then
+            for apk in CamOverlay-TV-unsigned.apk CamOverlay-Remote-unsigned.apk; do
+              badging=$("$ANDROID_HOME/build-tools/34.0.0/aapt" dump badging "$apk")
+              if [[ $badging != "package: name="*" versionCode='$version_code' versionName='$version_name' "* ]]; then
+                echo "Unexpected Android version in $apk for $CAMOVERLAY_RELEASE_TAG." >&2
+                exit 1
+              fi
+            done
+          fi
           git -C "$GITHUB_WORKSPACE" rev-parse HEAD > revision.txt
           sha256sum CamOverlay-*-unsigned.apk > SHA256SUMS
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: camoverlay-apks-${{ github.sha }}
+          name: camoverlay-apks-${{ github.ref_type == 'tag' && format('{0}-', github.ref_name) || '' }}${{ github.sha }}
           path: ${{ runner.temp }}/camoverlay-apks
           if-no-files-found: error
           retention-days: 14
