@@ -6,6 +6,9 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.Iterator;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 public final class SuiteStateTest {
   private static final long NOW = 1796460000000L;
@@ -18,6 +21,7 @@ public final class SuiteStateTest {
     transactionAndConflicts(args[0]);
     fixedAndPresets();
     transientPrivacyAndRecovery();
+    serviceLeasePreventsStaleWrites();
     discoveryRemovalSurvivesRestart();
     requestSemantics();
     System.out.println("MQTT v2 state, request replay, expiry, conflicts and transient privacy checks passed");
@@ -80,8 +84,11 @@ public final class SuiteStateTest {
     SuiteState suite = new SuiteState(persistence, VALIDATE);
     SuiteProtocol.Command privateCard = command("private-1", "phone", "notice.upsert", -1,
         "{\"id\":\"mirror-1\",\"text\":\"transient confidential content\",\"private\":true}", NOW);
-    check("tls_required".equals(suite.receive(privateCard, false, false, NOW,
-        SuiteStateTest::unexpectedDispatch).reason), "private card over plaintext is denied");
+    check("private_topic_required".equals(suite.receive(privateCard, false, false, NOW,
+        SuiteStateTest::unexpectedDispatch).reason), "public command route rejects private cards");
+    check("invalid_private".equals(suite.receive(command("public", "phone", "settings.patch", 0,
+        "{\"enabled\":true,\"private\":true}", NOW), false, true, NOW,
+        SuiteStateTest::unexpectedDispatch).reason), "private route rejects settings");
     SuiteProtocol.Command second = command("private-2", "phone", "notice.upsert", -1,
         privateCard.data.toString(), NOW);
     check("retained_command".equals(suite.receive(second, true, true, NOW,
@@ -101,8 +108,45 @@ public final class SuiteStateTest {
     SuiteState restarted = new SuiteState(persistence, VALIDATE);
     check("applied".equals(restarted.receive(second, false, true, NOW + 100, SuiteStateTest::unexpectedDispatch).status),
         "successful transient repeat returns saved result without re-render");
+    check("private_topic_required".equals(restarted.receive(second, false, false, NOW, SuiteStateTest::unexpectedDispatch).reason),
+        "public route cannot retrieve a cached private command response");
     check(!persistence.document.contains("transient confidential content") && restarted.revision() == 0,
         "private content and transient state excluded from persistence");
+  }
+
+  private static void serviceLeasePreventsStaleWrites() throws Exception {
+    Memory persistence = new Memory();
+    SuiteStorageLease old = new SuiteStorageLease(persistence);
+    SuiteState retired = new SuiteState(old, VALIDATE);
+    SuiteProtocol.Command command = command("old", "phone", "notice.upsert", -1,
+        "{\"id\":\"transient\",\"text\":\"Pending\"}", NOW);
+    CountDownLatch started = new CountDownLatch(1);
+    CountDownLatch finish = new CountDownLatch(1);
+    AtomicReference<SuiteProtocol.Reply> result = new AtomicReference<>();
+    Thread worker = new Thread(() -> result.set(retired.receive(command, false, false, NOW, (action, data, expiry) -> {
+      started.countDown();
+      try {
+        check(finish.await(4, TimeUnit.SECONDS), "old renderer released");
+      } catch (InterruptedException stopped) {
+        throw new AssertionError(stopped);
+      }
+      return null;
+    })));
+    worker.setDaemon(true);
+    worker.start();
+    check(started.await(4, TimeUnit.SECONDS), "old worker has persisted a transient marker");
+    old.revoke();
+    SuiteStorageLease current = new SuiteStorageLease(persistence);
+    SuiteState successor = new SuiteState(current, VALIDATE);
+    check(send(successor, "new", "phone", "settings.patch", 0, "{\"enabled\":false}", NOW).revision == 1,
+        "new service can save its first revision");
+    finish.countDown();
+    worker.join(4000);
+    check(!worker.isAlive() && "storage_failed".equals(result.get().reason), "retired worker cannot save stale data");
+    SuiteState loaded = new SuiteState(current, VALIDATE);
+    check(loaded.revision() == 1 && !loaded.state().getJSONObject("settings").getBoolean("enabled"),
+        "replacement revision survives retired worker finishing");
+    current.revoke();
   }
 
   private static void discoveryRemovalSurvivesRestart() throws Exception {

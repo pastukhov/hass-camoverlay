@@ -9,7 +9,9 @@ import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
 import java.nio.charset.Charset;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import javax.net.ssl.SSLException;
@@ -21,6 +23,7 @@ public class MqttClient {
   private static final long IO_TIMEOUT_MS = 15_000L;
   private static final int KEEP_ALIVE_SECONDS = 60;
   private static final int MAX_PENDING_PUBLISHES = 32;
+  private static final int MAX_STARTUP_COMMANDS = 4;
 
   public interface Listener {
     void onConnected();
@@ -29,14 +32,14 @@ public class MqttClient {
   }
 
   private final String host, clientId, user, pass, subTopic, configTopic, willTopic, willPayload;
-  private final String v2Topic, caPem;
+  private final String v2Topic, privateTopic, caPem;
   private final boolean tls;
   private final int port;
   private final Listener listener;
   private final Object writes = new Object();
   private final Map<Integer, Long> pending = new HashMap<>();
   private int nextPublishId = 16;
-  private volatile boolean running, connected, v2Subscribed;
+  private volatile boolean running, connected, v2Subscribed, privateSubscribed;
   private volatile Socket socket;
   private Thread thread;
 
@@ -50,6 +53,13 @@ public class MqttClient {
   public MqttClient(String host, int port, String clientId, String user, String pass,
                     String subTopic, String configTopic, String willTopic, String willPayload,
                     String v2Topic, boolean tls, String caPem, Listener listener) {
+    this(host, port, clientId, user, pass, subTopic, configTopic, willTopic, willPayload,
+        v2Topic, null, tls, caPem, listener);
+  }
+
+  public MqttClient(String host, int port, String clientId, String user, String pass,
+                    String subTopic, String configTopic, String willTopic, String willPayload,
+                    String v2Topic, String privateTopic, boolean tls, String caPem, Listener listener) {
     this.host = host;
     this.port = port;
     this.clientId = clientId;
@@ -60,6 +70,7 @@ public class MqttClient {
     this.willTopic = willTopic;
     this.willPayload = willPayload;
     this.v2Topic = v2Topic;
+    this.privateTopic = tls ? privateTopic : null;
     this.tls = tls;
     this.caPem = caPem;
     this.listener = listener;
@@ -67,6 +78,7 @@ public class MqttClient {
 
   public boolean isConnected() { return connected; }
   public boolean hasV2Subscription() { return connected && v2Subscribed; }
+  public boolean hasPrivateSubscription() { return connected && privateSubscribed; }
 
   public synchronized void start() {
     if (thread != null) return;
@@ -97,12 +109,18 @@ public class MqttClient {
             if (!running) break;
             connection.setSoTimeout(1000);
             InputStream in = connection.getInputStream();
-            handshake(connection, in);
+            List<StartupCommand> startup = handshake(connection, in);
             backoff = 1000;
             if (hasText(willTopic)) writePublish(connection, willTopic, "online", true, 0);
             if (!running) break;
             connected = true;
             if (listener != null) listener.onConnected();
+            for (StartupCommand command : startup) {
+              if (subscribed(command.topic)) {
+                deliver(command.topic, command.payload, command.retained);
+                acknowledge(connection, command.packetId);
+              }
+            }
             readLoop(connection, in);
           }
         } catch (IOException | RuntimeException error) {
@@ -115,6 +133,7 @@ public class MqttClient {
         } finally {
           connected = false;
           v2Subscribed = false;
+          privateSubscribed = false;
           socket = null;
           synchronized (pending) { pending.clear(); }
         }
@@ -129,7 +148,7 @@ public class MqttClient {
     }
   }
 
-  private void handshake(Socket connection, InputStream in) throws IOException {
+  private List<StartupCommand> handshake(Socket connection, InputStream in) throws IOException {
     ByteArrayOutputStream connect = new ByteArrayOutputStream();
     writeString(connect, "MQTT");
     connect.write(4); // MQTT 3.1.1
@@ -161,13 +180,18 @@ public class MqttClient {
 
     // Give the broker the opportunity to replay HLS configuration before accepting commands.
     // Missing retained data is allowed: text and photos work while video awaits a valid origin.
-    if (hasText(configTopic)) subscribe(connection, in, configTopic, 1, 0, true);
-    if (hasText(subTopic)) subscribe(connection, in, subTopic, 2, 0, false);
-    if (hasText(v2Topic)) v2Subscribed = subscribe(connection, in, v2Topic, 3, 1, true);
+    if (hasText(configTopic)) subscribe(connection, in, configTopic, 1, 0, true, null);
+    if (hasText(subTopic)) subscribe(connection, in, subTopic, 2, 0, false, null);
+    List<StartupCommand> startup = new ArrayList<>();
+    if (hasText(v2Topic)) v2Subscribed = subscribe(connection, in, v2Topic, 3, 1, true, startup);
+    if (v2Subscribed && hasText(privateTopic)) {
+      privateSubscribed = subscribe(connection, in, privateTopic, 4, 1, true, startup);
+    }
+    return startup;
   }
 
   private boolean subscribe(Socket connection, InputStream in, String topic, int packetId, int qos,
-                            boolean optional) throws IOException {
+                            boolean optional, List<StartupCommand> startup) throws IOException {
     ByteArrayOutputStream subscribe = new ByteArrayOutputStream();
     subscribe.write(0);
     subscribe.write(packetId);
@@ -179,8 +203,8 @@ public class MqttClient {
       int type = readByte(in, deadline);
       int length = readRemainingLength(in, deadline);
       if ((type & 0xF0) == 0x30) {
-        // MQTT permits retained PUBLISH before the matching SUBACK.
-        readPublish(connection, in, type, length, deadline);
+        // MQTT permits PUBLISH before the matching SUBACK. Defer v2 delivery until granted QoS 1.
+        readPublish(connection, in, type, length, deadline, startup);
         continue;
       }
       if (type != 0x90 || length != 3) throw new ProtocolException("invalid MQTT SUBACK");
@@ -262,7 +286,7 @@ public class MqttClient {
       long deadline = monotonicMs() + IO_TIMEOUT_MS;
       int length = readRemainingLength(in, deadline);
       if ((type & 0xF0) == 0x30) {
-        readPublish(connection, in, type, length, deadline);
+        readPublish(connection, in, type, length, deadline, null);
       } else if (type == 0x40 && length == 2) {
         int packetId = readPacketId(in, deadline);
         synchronized (pending) { pending.remove(packetId); }
@@ -275,7 +299,7 @@ public class MqttClient {
   }
 
   private void readPublish(Socket connection, InputStream in, int type, int length,
-                           long deadline) throws IOException {
+                           long deadline, List<StartupCommand> startup) throws IOException {
     int qos = (type >>> 1) & 3;
     if (qos > 1 || (qos == 0 && (type & 8) != 0) || length < (qos == 1 ? 5 : 3)) {
       throw new ProtocolException("invalid MQTT PUBLISH");
@@ -290,20 +314,53 @@ public class MqttClient {
     int payloadLength = length - 2 - topicLength - packetIdLength;
     boolean config = topic.equals(configTopic);
     boolean retained = (type & 1) != 0;
+    boolean commandTopic = topic.equals(v2Topic) || topic.equals(privateTopic);
+    if (commandTopic && qos == 1 && startup != null) {
+      int buffered = payloadLength;
+      for (StartupCommand command : startup) buffered += command.payload.length;
+      if (startup.size() >= MAX_STARTUP_COMMANDS || buffered > MAX_PACKET_BYTES) {
+        throw new ProtocolException("too many MQTT messages before SUBACK");
+      }
+      startup.add(new StartupCommand(topic, packetId, readBody(in, payloadLength, deadline), retained));
+      return;
+    }
     if (config && payloadLength > HlsOrigin.MAX_BYTES) {
       // Do not allocate an oversized config. Revoke trust just as for an empty publication.
       if (running && listener != null) listener.onMessage(topic, "", retained);
       discardBody(in, payloadLength, deadline);
-    } else if (config || topic.equals(subTopic) || (qos == 1 && v2Subscribed && topic.equals(v2Topic))) {
-      byte[] payload = readBody(in, payloadLength, deadline);
-      if (running && listener != null) listener.onMessage(topic, new String(payload, UTF_8), retained);
+    } else if (config || topic.equals(subTopic) || (qos == 1 && subscribed(topic))) {
+      deliver(topic, readBody(in, payloadLength, deadline), retained);
     } else {
       discardBody(in, payloadLength, deadline);
     }
-    if (qos == 1) {
-      ByteArrayOutputStream ack = new ByteArrayOutputStream(2);
-      writePacketId(ack, packetId);
-      send(connection, 0x40, ack);
+    if (qos == 1 && (!commandTopic || subscribed(topic))) acknowledge(connection, packetId);
+  }
+
+  private boolean subscribed(String topic) {
+    return (v2Subscribed && topic.equals(v2Topic)) || (privateSubscribed && topic.equals(privateTopic));
+  }
+
+  private void deliver(String topic, byte[] payload, boolean retained) {
+    if (running && listener != null) listener.onMessage(topic, new String(payload, UTF_8), retained);
+  }
+
+  private void acknowledge(Socket connection, int packetId) throws IOException {
+    ByteArrayOutputStream ack = new ByteArrayOutputStream(2);
+    writePacketId(ack, packetId);
+    send(connection, 0x40, ack);
+  }
+
+  private static final class StartupCommand {
+    final String topic;
+    final int packetId;
+    final byte[] payload;
+    final boolean retained;
+
+    StartupCommand(String topic, int packetId, byte[] payload, boolean retained) {
+      this.topic = topic;
+      this.packetId = packetId;
+      this.payload = payload;
+      this.retained = retained;
     }
   }
 

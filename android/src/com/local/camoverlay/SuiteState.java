@@ -63,38 +63,36 @@ final class SuiteState {
     boolean haDiscoveryKnown() { return haDiscoveryKnown; }
     long revision() { return state.optLong("revision", 0); }
 
-    SuiteProtocol.Reply receive(SuiteProtocol.Command command, boolean retained, boolean tls, long now,
+    SuiteProtocol.Reply receive(SuiteProtocol.Command command, boolean retained, boolean privateRoute, long now,
                                 Dispatch dispatch) {
         if (retained) return reject(command, "retained_command");
         if (!readable) return reject(command, "state_unavailable");
+        if (command.error != null) return reject(command, command.error);
+        if (privateRoute) {
+            if (!(Boolean.TRUE.equals(command.data.opt("private"))
+                    && ("notice.upsert".equals(command.action) || "notice.remove".equals(command.action)))) {
+                return reject(command, "invalid_private");
+            }
+        } else if (command.data.has("private")) {
+            return reject(command, "private_topic_required");
+        }
+        String key = privateRoute ? command.key() + "/private" : command.key();
         try {
-            JSONObject existing = results.optJSONObject(command.key());
+            JSONObject existing = results.optJSONObject(key);
             if (existing != null && existing.optLong("until") > now) {
                 return SuiteProtocol.Reply.restore(existing.getJSONObject("reply"));
             }
-            if (command.error != null) return reject(command, command.error);
             if (command.expiresAt <= now) return reject(command, "expired");
             if (command.expiresAt - now > SuiteProtocol.MAX_TTL_MS) return reject(command, "ttl_too_long");
             if ("state.get".equals(command.action)) return reply(command, "applied", null);
             JSONObject ledger = cleanedResults(now);
             if (ledger.length() >= MAX_RESULTS) return reject(command, "request_limit");
-            if (command.data.has("private")) {
-                if (!(command.data.opt("private") instanceof Boolean)) {
-                    return remember(command, reject(command, "invalid_private"), state, ledger);
-                }
-                if (!("notice.upsert".equals(command.action) || "notice.remove".equals(command.action))) {
-                    return remember(command, reject(command, "invalid_private"), state, ledger);
-                }
-                if (command.data.optBoolean("private") && !tls) {
-                    return remember(command, reject(command, "tls_required"), state, ledger);
-                }
-            }
             switch (command.action) {
                 case "notice.upsert":
                 case "notice.remove":
                 case "preview.show":
                 case "preview.clear":
-                    return transientAction(command, ledger, dispatch);
+                    return transientAction(command, key, ledger, dispatch);
                 case "settings.patch":
                 case "fixed.upsert":
                 case "fixed.remove":
@@ -103,7 +101,7 @@ final class SuiteState {
                 case "preset.remove":
                     return durableAction(command, now, ledger);
                 default:
-                    return remember(command, reply(command, "unsupported", "unknown_action"), state, ledger);
+                    return remember(command, key, reply(command, "unsupported", "unknown_action"), state, ledger);
             }
         } catch (JSONException | StackOverflowError invalid) {
             return reject(command, "invalid_data");
@@ -141,25 +139,25 @@ final class SuiteState {
         return next;
     }
 
-    private SuiteProtocol.Reply transientAction(SuiteProtocol.Command command, JSONObject ledger,
+    private SuiteProtocol.Reply transientAction(SuiteProtocol.Command command, String key, JSONObject ledger,
                                                  Dispatch dispatch) throws JSONException {
         if (("notice.upsert".equals(command.action) || "notice.remove".equals(command.action))
                 && SuiteProtocol.identifier(command.data, "id") == null) return reject(command, "invalid_id");
         // A crash after the renderer receives the payload must not replay transient content.
-        putResult(ledger, command, reject(command, "interrupted"));
+        putResult(ledger, command, key, reject(command, "interrupted"));
         if (!commit(state, ledger)) return reject(command, "storage_failed");
         String error = dispatch.send(command.action, command.data, command.expiresAt);
         SuiteProtocol.Reply result = error == null ? reply(command, "applied", null) : reject(command, error);
-        return remember(command, result, state, SuiteProtocol.copy(ledger));
+        return remember(command, key, result, state, SuiteProtocol.copy(ledger));
     }
 
     private SuiteProtocol.Reply durableAction(SuiteProtocol.Command command, long now, JSONObject ledger)
             throws JSONException {
         if (command.expectedRevision < 0) {
-            return remember(command, reject(command, "revision_required"), state, ledger);
+            return remember(command, command.key(), reject(command, "revision_required"), state, ledger);
         }
         if (command.expectedRevision != revision()) {
-            return remember(command, reply(command, "conflict", "revision_mismatch"), state, ledger);
+            return remember(command, command.key(), reply(command, "conflict", "revision_mismatch"), state, ledger);
         }
         JSONObject candidate = SuiteProtocol.copy(state);
         JSONObject data = command.data;
@@ -201,10 +199,10 @@ final class SuiteState {
             }
         }
         if (error == null && candidate.toString().getBytes(UTF_8).length > MAX_STATE_BYTES) error = "state_limit";
-        if (error != null) return remember(command, reject(command, error), state, ledger);
+        if (error != null) return remember(command, command.key(), reject(command, error), state, ledger);
         long next = revision() + 1;
         candidate.put("revision", next);
-        return remember(command, new SuiteProtocol.Reply(command.action, "applied", next, null), candidate, ledger);
+        return remember(command, command.key(), new SuiteProtocol.Reply(command.action, "applied", next, null), candidate, ledger);
     }
 
     private String upsertFixed(JSONObject fixed, String id, JSONObject data, long now, boolean template)
@@ -257,15 +255,15 @@ final class SuiteState {
         return null;
     }
 
-    private SuiteProtocol.Reply remember(SuiteProtocol.Command command, SuiteProtocol.Reply reply,
+    private SuiteProtocol.Reply remember(SuiteProtocol.Command command, String key, SuiteProtocol.Reply reply,
                                           JSONObject candidate, JSONObject ledger) throws JSONException {
-        putResult(ledger, command, reply);
+        putResult(ledger, command, key, reply);
         return commit(candidate, ledger) ? reply : reject(command, "storage_failed");
     }
 
-    private void putResult(JSONObject ledger, SuiteProtocol.Command command, SuiteProtocol.Reply reply)
+    private void putResult(JSONObject ledger, SuiteProtocol.Command command, String key, SuiteProtocol.Reply reply)
             throws JSONException {
-        ledger.put(command.key(), new JSONObject().put("until", command.expiresAt + RESULT_GRACE_MS)
+        ledger.put(key, new JSONObject().put("until", command.expiresAt + RESULT_GRACE_MS)
                 .put("reply", reply.json(null)));
     }
 

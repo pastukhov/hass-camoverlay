@@ -115,6 +115,7 @@ public final class MqttClientTest {
       }
     }
     qos1();
+    qos1DeniedAtStartup();
     check(MqttTls.matchesDns("broker.example.test", "*.example.test"), "allow one DNS wildcard label");
     check(!MqttTls.matchesDns("other.broker.example.test", "*.example.test"), "deny two wildcard labels");
     System.out.println("MQTT framing, QoS 1, reconnect and retained HLS configuration checks passed");
@@ -125,7 +126,7 @@ public final class MqttClientTest {
     String state = "camoverlay/synthetic/v2/state";
     List<String> delivered = new ArrayList<>();
     AtomicReference<Throwable> failure = new AtomicReference<>();
-    CountDownLatch commands = new CountDownLatch(3);
+    CountDownLatch commands = new CountDownLatch(4);
     CountDownLatch allAcked = new CountDownLatch(1);
     CountDownLatch received = new CountDownLatch(1);
     try (ServerSocket server = new ServerSocket(0, 5, InetAddress.getLoopbackAddress())) {
@@ -144,6 +145,7 @@ public final class MqttClientTest {
           byte[] expected = publishBody(command, "\u0001");
           check(subscription[0] == 0 && subscription[1] == 3 && Arrays.equals(expected,
               Arrays.copyOfRange(subscription, 2, subscription.length)), "v2 requests QoS 1");
+          out.write(publishPacket(0x32, command, "\000\010startup"));
           out.write(new byte[]{(byte) 0x90, 3, 0, 3, 1});
           out.flush();
           check(in.readUnsignedByte() == 0x31, "single canonical online availability");
@@ -153,7 +155,7 @@ public final class MqttClientTest {
           out.write(publishPacket(0x3A, command, "\000\011duplicate"));
           out.write(publishPacket(0x33, command, "\000\012retained"));
           out.flush();
-          for (int id : new int[]{9, 9, 10}) {
+          for (int id : new int[]{8, 9, 9, 10}) {
             check(in.readUnsignedByte() == 0x40 && Arrays.equals(readBody(in), new byte[]{0, (byte) id}),
                 "PUBACK echoes incoming QoS 1 packet ID");
           }
@@ -175,7 +177,8 @@ public final class MqttClientTest {
       broker.setDaemon(true);
       broker.start();
       MqttClient client = new MqttClient("127.0.0.1", server.getLocalPort(), "synthetic-v2", "", "",
-          TOPIC, ORIGIN, "camoverlay/synthetic/availability", "offline", command, false, "",
+          TOPIC, ORIGIN, "camoverlay/synthetic/availability", "offline", command,
+          "camoverlay/synthetic/v2/private", false, "",
           new MqttClient.Listener() {
             public void onConnected() { }
             public void onMessage(String topic, String payload, boolean retained) {
@@ -191,8 +194,64 @@ public final class MqttClientTest {
         check(client.hasV2Subscription() && client.publishQos1(state, "{}", true), "v2 can publish state");
         check(received.await(4, TimeUnit.SECONDS), "broker got QoS 1 acknowledgments and state");
         if (failure.get() != null) throw new AssertionError(failure.get());
-        check(delivered.equals(Arrays.asList("live false", "duplicate false", "retained true")),
+        check(delivered.equals(Arrays.asList("startup false", "live false", "duplicate false", "retained true")),
             "QoS 0 commands are ignored and retained delivery is marked");
+      } finally {
+        client.stop();
+      }
+    }
+  }
+
+  private static void qos1DeniedAtStartup() throws Exception {
+    String command = "camoverlay/synthetic/v2/command";
+    String privateTopic = "camoverlay/synthetic/v2/private";
+    AtomicReference<Throwable> failure = new AtomicReference<>();
+    AtomicReference<String> delivered = new AtomicReference<>();
+    CountDownLatch checked = new CountDownLatch(1);
+    try (ServerSocket server = new ServerSocket(0, 5, InetAddress.getLoopbackAddress())) {
+      Thread broker = new Thread(() -> {
+        try (Socket connection = server.accept()) {
+          connection.setSoTimeout(2000);
+          DataInputStream in = new DataInputStream(connection.getInputStream());
+          OutputStream out = connection.getOutputStream();
+          check(in.readUnsignedByte() == 0x10, "v2 denied CONNECT");
+          readBody(in);
+          out.write(new byte[]{0x20, 2, 0, 0});
+          acknowledgeSubscription(in, out, TOPIC, 2, false);
+          check(in.readUnsignedByte() == 0x82, "v2 startup subscription");
+          readBody(in);
+          out.write(publishPacket(0x32, command, "\000\014must-not-deliver"));
+          out.write(new byte[]{(byte) 0x90, 3, 0, 3, (byte) 0x80});
+          out.flush();
+          check(in.readUnsignedByte() == 0x31, "v1 still goes online after v2 denial");
+          readBody(in);
+          out.write(publishPacket(0x30, TOPIC, "legacy-live"));
+          out.flush();
+          connection.setSoTimeout(350);
+          try {
+            in.readUnsignedByte();
+            throw new AssertionError("denied command was acknowledged or private topic subscribed over plaintext");
+          } catch (java.net.SocketTimeoutException expected) { }
+        } catch (Exception | AssertionError error) {
+          failure.set(error);
+        } finally {
+          checked.countDown();
+        }
+      }, "fake-mqtt-deny-v2-broker");
+      broker.setDaemon(true);
+      broker.start();
+      MqttClient client = new MqttClient("127.0.0.1", server.getLocalPort(), "synthetic-v2-denied", "", "",
+          TOPIC, null, "camoverlay/synthetic/availability", "offline", command, privateTopic, false, "",
+          new MqttClient.Listener() {
+            public void onConnected() { }
+            public void onMessage(String topic, String payload, boolean retained) { delivered.set(payload); }
+            public void onDisconnected(String reason) { }
+          });
+      try {
+        client.start();
+        check(checked.await(4, TimeUnit.SECONDS), "broker checked denied startup command");
+        if (failure.get() != null) throw new AssertionError(failure.get());
+        check("legacy-live".equals(delivered.get()) && !client.hasPrivateSubscription(), "legacy alone received");
       } finally {
         client.stop();
       }

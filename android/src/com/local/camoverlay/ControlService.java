@@ -39,6 +39,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Always-on foreground service. Connects to MQTT, listens for commands on
@@ -66,6 +67,7 @@ public class ControlService extends Service {
     private final ThreadPoolExecutor suiteWorker = new ThreadPoolExecutor(1, 1, 0L, TimeUnit.MILLISECONDS,
             new ArrayBlockingQueue<>(8), new ThreadPoolExecutor.AbortPolicy());
     private SuiteStorage suiteStorage;
+    private SuiteStorageLease suiteLease;
     private SuiteState suiteState;
     private volatile JSONObject suiteSnapshot;
     private volatile long suiteRevision;
@@ -130,6 +132,7 @@ public class ControlService extends Service {
         brokerTls = prefs.tls();
         if (SuiteProtocol.identifier(suiteDevice)) {
             suiteStorage = new SuiteStorage(this, suiteDevice);
+            suiteLease = new SuiteStorageLease(suiteStorage);
             submitSuite(this::initializeSuite);
         }
         startForegroundNotice();
@@ -237,11 +240,15 @@ public class ControlService extends Service {
         final String topic = prefs.cmdTopic();
         final String originTopic = prefs.hlsOriginTopic();
         final String suiteTopic = suiteStorage == null ? null : suiteBaseTopic + "command";
+        final String user = prefs.user();
+        final String password = prefs.pass();
+        final boolean authenticatedTls = brokerTls && !user.isEmpty() && !password.isEmpty();
+        final String privateTopic = suiteTopic != null && authenticatedTls ? suiteBaseTopic + "private" : null;
         hlsOrigin = new HlsOrigin(prefs.host());
         String clientId = "camoverlay-" + prefs.device() + "-" + (System.currentTimeMillis() % 100000);
         mqtt = new MqttClient(
-                prefs.host(), prefs.port(), clientId, prefs.user(), prefs.pass(),
-                topic, originTopic, suiteAvailabilityTopic, "offline", suiteTopic, brokerTls, prefs.caPem(),
+                prefs.host(), prefs.port(), clientId, user, password,
+                topic, originTopic, suiteAvailabilityTopic, "offline", suiteTopic, privateTopic, brokerTls, prefs.caPem(),
                 new MqttClient.Listener() {
                     public void onConnected() {
                         if (destroyed) return;
@@ -261,7 +268,9 @@ public class ControlService extends Service {
                         } else if (topic.equals(receivedTopic)) {
                             handleCommand(payload, retained, hlsOrigin.current());
                         } else if (receivedTopic.equals(suiteTopic)) {
-                            handleSuiteCommand(payload, retained);
+                            handleSuiteCommand(payload, retained, false);
+                        } else if (receivedTopic.equals(privateTopic)) {
+                            handleSuiteCommand(payload, retained, true);
                         }
                     }
                     public void onDisconnected(String reason) {
@@ -283,7 +292,7 @@ public class ControlService extends Service {
     };
 
     private void initializeSuite() {
-        suiteState = new SuiteState(suiteStorage, new SuiteState.Display() {
+        suiteState = new SuiteState(suiteLease, new SuiteState.Display() {
             @Override public String validateSettings(JSONObject settings) { return OverlayStyle.validateSettings(settings); }
             @Override public String validateFixed(JSONObject item) { return OverlayStyle.validateFixed(item); }
         });
@@ -294,7 +303,7 @@ public class ControlService extends Service {
         refreshSuite(System.currentTimeMillis());
     }
 
-    private void handleSuiteCommand(String payload, boolean retained) {
+    private void handleSuiteCommand(String payload, boolean retained, boolean privateRoute) {
         SuiteProtocol.Command command = SuiteProtocol.Command.parse(payload);
         if (command == null || destroyed) return;
         long connection = mqttGeneration;
@@ -304,7 +313,7 @@ public class ControlService extends Service {
             long now = System.currentTimeMillis();
             if (suiteState.sweep(now)) updateSuiteSnapshot();
             long previous = suiteState.revision();
-            SuiteProtocol.Reply reply = suiteState.receive(command, retained, brokerTls, now,
+            SuiteProtocol.Reply reply = suiteState.receive(command, retained, privateRoute, now,
                     (action, data, expiresAt) -> dispatchSuite(action, data, expiresAt, screen, connection));
             if (previous != suiteState.revision()) updateSuiteSnapshot();
             if ("state.get".equals(command.action) && "applied".equals(reply.status)) publishSuiteState = true;
@@ -320,7 +329,9 @@ public class ControlService extends Service {
     private String dispatchSuite(String action, JSONObject data, long expiresAt, long screen, long connection) {
         // This transport-only flag must not enter the display schema or persisted state.
         data.remove("private");
+        AtomicBoolean claimed = new AtomicBoolean();
         FutureTask<String> render = new FutureTask<>(() -> {
+            if (!claimed.compareAndSet(false, true)) return "renderer_busy";
             if (destroyed || renderer == null) return "renderer_unavailable";
             if (!MQTT_CONNECTED || connection != mqttGeneration) return "disconnected";
             if (System.currentTimeMillis() >= expiresAt) return "expired";
@@ -331,16 +342,22 @@ public class ControlService extends Service {
         });
         if (!main.post(render)) return "renderer_unavailable";
         try {
-            return render.get(2500L, TimeUnit.MILLISECONDS);
+            try {
+                return render.get(2500L, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException blocked) {
+                if (claimed.compareAndSet(false, true)) {
+                    render.cancel(false);
+                    return "renderer_busy";
+                }
+                return render.get();
+            }
         } catch (InterruptedException stopped) {
             Thread.currentThread().interrupt();
             return "interrupted";
         } catch (ExecutionException unavailable) {
             return "renderer_unavailable";
-        } catch (TimeoutException blocked) {
-            return "renderer_busy";
         } finally {
-            render.cancel(false);
+            if (claimed.compareAndSet(false, true)) render.cancel(false);
             main.removeCallbacks(render);
         }
     }
@@ -448,15 +465,19 @@ public class ControlService extends Service {
             if (manager != null) manager.getDefaultDisplay().getRealSize(dimensions);
             JSONArray actions = new JSONArray();
             for (String action : SuiteProtocol.ACTIONS) actions.put(action);
-            return new JSONObject().put("v", SuiteProtocol.VERSION).put("device_id", suiteDevice)
+            MqttClient client = mqtt;
+            boolean privateNotices = brokerTls && client != null && client.hasPrivateSubscription();
+            JSONObject caps = new JSONObject().put("v", SuiteProtocol.VERSION).put("device_id", suiteDevice)
                     .put("firmware", firmwareVersion()).put("android_sdk", Build.VERSION.SDK_INT)
                     .put("schemas", new JSONArray().put(1).put(2)).put("actions", actions)
                     .put("availability_topic", suiteAvailabilityTopic).put("mqtt_tls", brokerTls)
                     .put("media_formats", new JSONArray().put("image/jpeg").put("image/png").put("image/webp")
                             .put("image/mdi").put("hls_intercom_v1"))
-                    .put("features", new JSONObject().put("private_notices", brokerTls).put("pairing_qr", true)
+                    .put("features", new JSONObject().put("private_notices", privateNotices).put("pairing_qr", true)
                             .put("broker_migration", false).put("general_video", false).put("ha_discovery", true))
-                    .put("display", new JSONObject().put("width", dimensions.x).put("height", dimensions.y)).toString();
+                    .put("display", new JSONObject().put("width", dimensions.x).put("height", dimensions.y));
+            if (privateNotices) caps.put("private_topic", suiteBaseTopic + "private");
+            return caps.toString();
         } catch (Exception unavailable) {
             return null;
         }
@@ -655,6 +676,7 @@ public class ControlService extends Service {
     @Override
     public void onDestroy() {
         destroyed = true;
+        if (suiteLease != null) suiteLease.revoke();
         RUNNING = false;
         MQTT_CONNECTED = false;
         unregisterReceiver(screenChanges);

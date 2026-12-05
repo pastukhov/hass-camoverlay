@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CamOverlay v2 retained capabilities",
+  "type": "object",
+  "required": ["v", "device_id", "firmware", "android_sdk", "schemas", "actions", "availability_topic", "mqtt_tls", "features", "media_formats", "display"],
+  "properties": {
+    "v": {"const": 2},
+    "device_id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$"},
+    "firmware": {"type": "string"},
+    "android_sdk": {"type": "integer", "minimum": 17},
+    "schemas": {"type": "array", "items": {"type": "integer"}},
+    "actions": {"type": "array", "items": {"type": "string"}},
+    "availability_topic": {"type": "string", "pattern": "^camoverlay/[A-Za-z0-9_-]{1,64}/availability$"},
+    "mqtt_tls": {"type": "boolean"},
+    "private_topic": {"type": "string", "pattern": "^camoverlay/[A-Za-z0-9_-]{1,64}/v2/private$"},
+    "features": {"type": "object", "additionalProperties": {"type": "boolean"}},
+    "media_formats": {"type": "array", "items": {"type": "string"}},
+    "display": {
+      "type": "object",
+      "required": ["width", "height"],
+      "properties": {
+        "width": {"type": "integer", "minimum": 0},
+        "height": {"type": "integer", "minimum": 0}
+      }
+    }
+  },
+  "dependentRequired": {"private_topic": ["mqtt_tls", "features"]}
+}
