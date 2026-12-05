@@ -5,6 +5,7 @@ import org.json.JSONObject;
 public final class SuiteRendererTest {
   public static void main(String[] args) throws Exception {
     validateLayouts();
+    keepBackgroundBehindIntercom();
     constrainImageSources();
     replaceAndRemoveNotices();
     prioritizeIntercomAndExpire();
@@ -31,6 +32,16 @@ public final class SuiteRendererTest {
     equal("invalid_fixed", OverlayStyle.validateFixed(new JSONObject("{\"text\":\"fixed\",\"image_url\":\"https://a/b\"}")));
     equal("unsupported_media", OverlayStyle.validateNotice(new JSONObject("{\"video_url\":\"https://a/live.m3u8\"}")));
     equal("empty_notice", OverlayStyle.validateNotice(new JSONObject("{\"id\":\"notice\"}")));
+  }
+
+  private static void keepBackgroundBehindIntercom() throws Exception {
+    JSONObject enabled = new JSONObject("{\"background\":{\"enabled\":true}}");
+    equal(true, OverlayStyle.showBackground(enabled, false));
+    equal(false, OverlayStyle.showBackground(enabled, true));
+    equal(true, OverlayStyle.showBackground(enabled, false));
+    enabled.put("enabled", false);
+    equal(false, OverlayStyle.showBackground(enabled, false));
+    equal(false, OverlayStyle.showBackground(new JSONObject(), false));
   }
 
   private static void constrainImageSources() throws Exception {

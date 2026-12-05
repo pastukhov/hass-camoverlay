@@ -19,6 +19,11 @@ final class OverlayStyle {
     return value == null ? new JSONObject() : value;
   }
 
+  static boolean showBackground(JSONObject settings, boolean intercomActive) {
+    return !intercomActive && settings.optBoolean("enabled", true)
+        && section(settings, "background").optBoolean("enabled", false);
+  }
+
   static String validateSettings(JSONObject settings) {
     Iterator<String> keys = settings.keys();
     while (keys.hasNext()) {

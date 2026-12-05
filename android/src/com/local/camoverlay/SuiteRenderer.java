@@ -269,7 +269,8 @@ final class SuiteRenderer {
     ArrayList<JSONObject> shownFixed = new ArrayList<>();
     long fixedExpiry = collectFixed(effective, shownFixed, wall);
     boolean showClock = enabled && clock.optBoolean("enabled", false);
-    boolean showBackground = enabled && background.optBoolean("enabled", false);
+    // A settings change can attach this window above an already visible v1 video.
+    boolean showBackground = OverlayStyle.showBackground(effective, intercomActive);
     boolean showDebug = enabled && effective.optBoolean("debug", false);
     boolean showBanner = enabled && effective.optBoolean("mqtt_banner", false) && bannerUntil > now;
     long deadline = notices.nextDeadline();
