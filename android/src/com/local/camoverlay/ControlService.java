@@ -81,7 +81,7 @@ public class ControlService extends Service {
     private HlsOrigin hlsOrigin;
     private OverlayService renderer;
     private DisplayManager displays;
-    private boolean bound;
+    private boolean bound, suiteInitialized;
     private volatile boolean destroyed;
     private volatile long screenGeneration;
     private final Runnable revalidateVideo = () -> {
@@ -231,7 +231,8 @@ public class ControlService extends Service {
     }
 
     private void connectMqtt() {
-        if (mqtt != null) return;
+        if (destroyed || mqtt != null || (bound && renderer == null)
+                || (suiteStorage != null && !suiteInitialized)) return;
         BROKER = prefs.host() + ":" + prefs.port();
         if (prefs.host().isEmpty()) {
             LAST_ERROR = "MQTT broker is not configured";
@@ -301,6 +302,12 @@ public class ControlService extends Service {
             updateSuiteSnapshot();
         }
         refreshSuite(System.currentTimeMillis());
+        main.post(() -> {
+            if (destroyed) return;
+            // The layer policy was posted first. An overlay binding that arrives later applies it before connecting.
+            suiteInitialized = true;
+            connectMqtt();
+        });
     }
 
     private void handleSuiteCommand(String payload, boolean retained, boolean privateRoute) {
