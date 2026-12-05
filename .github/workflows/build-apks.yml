@@ -1,4 +1,4 @@
-name: Build Android APKs
+name: Build and release Android APKs
 
 on:
   push:
@@ -30,7 +30,7 @@ jobs:
           cmdline-tools-version: '12266719'
           log-accepted-android-sdk-licenses: false
           packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
-      - name: Test and build APKs for local release signing
+      - name: Test and build unsigned APKs
         env:
           CAMOVERLAY_JSON_JAR: ${{ runner.temp }}/android-json.jar
           CAMOVERLAY_RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
@@ -65,4 +65,60 @@ jobs:
           name: camoverlay-apks-${{ github.ref_type == 'tag' && format('{0}-', github.ref_name) || '' }}${{ github.sha }}
           path: ${{ runner.temp }}/camoverlay-apks
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.repository == 'pastukhov/hass-camoverlay'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: android-release
+    concurrency:
+      group: android-release-${{ github.ref }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android build tools
+        uses: android-actions/setup-android@be39fa834029ff78f1a44aa3bb0819b8fc2bd8fd # v4
+        with:
+          cmdline-tools-version: '12266719'
+          log-accepted-android-sdk-licenses: false
+          packages: 'build-tools;34.0.0'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: camoverlay-apks-${{ github.ref_name }}-${{ github.sha }}
+          path: ${{ runner.temp }}/camoverlay-unsigned
+          digest-mismatch: error
+      - name: Sign and verify both APKs
+        env:
+          TV_KEYSTORE_BASE64: ${{ secrets.CAMOVERLAY_TV_KEYSTORE_BASE64 }}
+          CAMOVERLAY_KS_PASS: ${{ secrets.CAMOVERLAY_TV_KEYSTORE_PASSWORD }}
+          REMOTE_KEYSTORE_BASE64: ${{ secrets.CAMOVERLAY_REMOTE_KEYSTORE_BASE64 }}
+          CAMOVERLAY_REMOTE_KS_PASS: ${{ secrets.CAMOVERLAY_REMOTE_KEYSTORE_PASSWORD }}
+        run: |
+          : "${TV_KEYSTORE_BASE64:?Missing TV signing keystore}"
+          : "${REMOTE_KEYSTORE_BASE64:?Missing remote signing keystore}"
+          umask 077
+          key_dir=$(mktemp -d)
+          trap 'rm -rf -- "$key_dir"' EXIT
+          export CAMOVERLAY_KEYSTORE="$key_dir/tv.p12"
+          export CAMOVERLAY_REMOTE_KEYSTORE="$key_dir/remote.p12"
+          printf '%s' "$TV_KEYSTORE_BASE64" | base64 --decode > "$CAMOVERLAY_KEYSTORE"
+          printf '%s' "$REMOTE_KEYSTORE_BASE64" | base64 --decode > "$CAMOVERLAY_REMOTE_KEYSTORE"
+          unset TV_KEYSTORE_BASE64 REMOTE_KEYSTORE_BASE64
+          release/sign-apks.sh "$RUNNER_TEMP/camoverlay-unsigned" "$GITHUB_REF_NAME" \
+            "$(git rev-parse HEAD)" "$RUNNER_TEMP/camoverlay-signed"
+      - name: Publish both APKs to GitHub Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bash release/publish-apks.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" \
+            "$RUNNER_TEMP/camoverlay-signed"
