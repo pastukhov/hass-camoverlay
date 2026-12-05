@@ -6,11 +6,24 @@ CamOverlay subscribes to `camoverlay/<device>/cmd` and displays notices and came
 
 1. Open CamOverlay and grant **Display over other apps**.
 2. Enter the MQTT broker host, port, login, and device name. The device name selects the MQTT topic suffix. A camera URL is optional for the legacy `pip` and `full` commands.
-3. Save and restart. Check that the service reports MQTT connected. On TVs that require an autostart setting, enable it for CamOverlay in the device settings.
+3. For a TLS broker, enable **Защищённое подключение MQTT (TLS)**. If it uses a private CA, choose its PEM certificate file from the TV or USB storage. The imported certificates are scoped to CamOverlay's MQTT connection.
+4. Save and restart. Check that the service reports MQTT connected. On TVs that require an autostart setting, enable it for CamOverlay in the device settings.
 
 Grant the TV MQTT identity read access to its `cmd` and `hls_origin` topics and write access to its `availability`, `state`, and `notice_status` topics. Publishers need write access to their target TVs’ exact `cmd` topics. Give write access to `hls_origin` to the provisioning identity.
 
 For live video, publish a retained UTF-8 origin such as `http://broker.example:19846` to `camoverlay/<device>/hls_origin` using a provisioning identity. The HLS host must match the configured broker host. A live update takes effect as it arrives. A zero-byte retained publication clears both the TV’s origin and the broker’s retained value. The TV also clears its current origin after a malformed, oversized, or different-host update and reloads the origin on each connection. Text and JPEG notices work before the TV receives a valid HLS origin.
+
+## Pair an Android remote
+
+Use **Показать QR для пульта** after saving the MQTT profile. The QR contains only the broker host and port, whether it uses TLS, and the TV's MQTT ID. Enter the phone's assigned credentials and import its CA certificate, if required, on the phone.
+
+## MQTT v2 display
+
+Use the [MQTT v2 protocol](../docs/protocol/README.md) to change the clock, dimming background, fixed indicators and card style or to manage notices and previews. Each corner has its own stack. Existing v1 phone or intercom notifications continue to use their existing topics. An active v1 card takes priority over v2 temporary cards, and the queue only resumes entries whose absolute TTL remains valid. Turning the screen off or losing MQTT drops temporary notices and previews. Fixed settings recover from local storage.
+
+v2 cards accept inline JPEG or HTTPS JPEG, PNG and WebP via exact origins configured under `media.image_origins`. HTTPS images rely on Android's system trust, allow no redirects, and use compressed and decoded size caps. The linked text remains visible if loading fails. Arbitrary v2 stream URLs are currently reported as unsupported. The trusted v1 intercom HLS route is available as before.
+
+The TV recognizes the [bundled MDI names](assets/mdi-icons.txt) without a prefix, with `mdi:` or with `mdi-`. The atlas rasterizes 153 non-brand symbols from [Pictogrammers Material Design Icons Webfont](https://pictogrammers.com/docs/library/mdi/getting-started/webfont/) 7.4.47. The [upstream license and attribution](assets/licenses/material-design-icons.txt) accompany the packaged atlas.
 
 ## MQTT notices
 

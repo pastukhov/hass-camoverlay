@@ -54,6 +54,10 @@ final class NoticeController {
   void receive(NoticeCommand.Parsed parsed, long absoluteDeadline, long displayDeadline,
                boolean screenOn, boolean permission, URI originSnapshot) {
     NoticeCommand command = parsed.command;
+    if (overlay != null && !overlay.isEnabled()) {
+      status.publish(command, "skipped", "disabled");
+      return;
+    }
     long elapsed = SystemClock.elapsedRealtime();
     NoticeTimeline.Window previous = timeline.current();
     if (previous != null && timeline.isDue(previous, elapsed)) {

@@ -4,6 +4,7 @@ import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
+import android.content.res.Configuration;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Typeface;
@@ -41,6 +42,7 @@ public class OverlayService extends Service {
     private View decor;          // what we hand to the WindowManager
     private final List<StreamCell> cells = new ArrayList<>();
     private NoticeOverlay notices;
+    private SuiteRenderer suite;
     private boolean shown = false;
 
     final class LocalBinder extends Binder {
@@ -50,14 +52,17 @@ public class OverlayService extends Service {
     @Override public void onCreate() {
         super.onCreate();
         wm = (WindowManager) getSystemService(WINDOW_SERVICE);
-        notices = new NoticeOverlay(this);
+        suite = new SuiteRenderer(this);
+        notices = new NoticeOverlay(this, suite);
     }
 
     NoticeOverlay notices() { return notices; }
 
+    SuiteRenderer suite() { return suite; }
+
     boolean showCamera(Intent intent) {
         stopCamera();
-        if (!canShow(this)) return false;
+        if (!canShow(this) || !suite.overlayEnabled()) return false;
         boolean isTv = getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
         String mode = intent != null ? intent.getStringExtra("mode") : null;
 
@@ -68,7 +73,10 @@ public class OverlayService extends Service {
         }
 
         if (!shown) stopCamera();
-        else for (StreamCell c : cells) c.start();
+        else {
+            for (StreamCell c : cells) c.start();
+            suite.raise();
+        }
         return shown;
     }
 
@@ -307,8 +315,15 @@ public class OverlayService extends Service {
     }
 
     @Override
+    public void onConfigurationChanged(Configuration configuration) {
+        super.onConfigurationChanged(configuration);
+        suite.screenChanged(screenOn(this));
+    }
+
+    @Override
     public void onDestroy() {
         notices.close();
+        suite.destroy();
         stopCamera();
         super.onDestroy();
     }

@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.local.camoverlay.intercom"
-    android:versionCode="112"
-    android:versionName="1.2.3-intercom">
+    android:versionCode="113"
+    android:versionName="1.3.0-suite">
 
     <uses-sdk android:minSdkVersion="17" android:targetSdkVersion="30" />
 

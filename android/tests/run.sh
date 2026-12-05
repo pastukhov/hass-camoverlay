@@ -18,3 +18,4 @@ classpath="$CAMOVERLAY_JSON_JAR:$android_jar"
 "$java" -classpath "$tmp:$classpath" com.local.camoverlay.NoticeTest
 "$java" -classpath "$tmp:$classpath" com.local.camoverlay.MqttClientTest
 "$java" -classpath "$tmp:$classpath" com.local.camoverlay.SuiteStateTest "$app_dir/../docs/protocol/examples-v2.json"
+"$java" -classpath "$tmp:$classpath" com.local.camoverlay.SuiteRendererTest

@@ -1,8 +1,12 @@
 package com.local.camoverlay;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
+import android.graphics.Bitmap;
+import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -18,14 +22,27 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import com.google.zxing.WriterException;
+import com.google.zxing.common.BitMatrix;
+
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.net.InetAddress;
 import java.net.NetworkInterface;
+import java.security.cert.Certificate;
+import java.security.cert.CertificateException;
+import java.security.cert.CertificateFactory;
+import java.security.cert.X509Certificate;
+import java.util.Collection;
 import java.util.Enumeration;
 
 /**
@@ -36,12 +53,17 @@ import java.util.Enumeration;
  */
 public class MainActivity extends Activity {
 
+    private static final int PICK_BROKER_CA = 821;
+    private static final int MAX_CA_BYTES = 32_768;
+
     private Prefs prefs;
     private Theme th;
     private boolean tv;
 
     private EditText edHost, edPort, edUser, edPass, edDevice, edUrl;
-    private Switch swAutostart;
+    private Switch swAutostart, swTls;
+    private TextView caStatus;
+    private String caPem;
     private Button toggleBtn;
     private TextView stService, stMqtt, stOverlay, stNotif, stBattery, diag;
 
@@ -57,6 +79,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle b) {
         super.onCreate(b);
         prefs = new Prefs(this);
+        caPem = b == null ? prefs.caPem() : b.getString("brokerCa", prefs.caPem());
         th = new Theme(this);
         tv = prefs.isTv();
 
@@ -117,10 +140,25 @@ public class MainActivity extends Activity {
         edDevice = field(cfg, "Имя устройства (топик)", prefs.device(), InputType.TYPE_CLASS_TEXT);
         edUrl = field(cfg, "URL камеры", prefs.url(), InputType.TYPE_CLASS_TEXT);
 
-        cfg.addView(switchRow());
+        swTls = new Switch(this);
+        swTls.setChecked(b == null ? prefs.tls() : b.getBoolean("brokerTls", prefs.tls()));
+        cfg.addView(switchRow("Защищённое подключение MQTT (TLS)", swTls));
+        caStatus = hint("");
+        updateCaStatus();
+        cfg.addView(caStatus);
+        cfg.addView(tonalButton("Выбрать сертификат брокера с диска", v -> chooseBrokerCa()));
+        cfg.addView(tonalButton("Использовать системные сертификаты", v -> {
+            caPem = "";
+            updateCaStatus();
+        }));
+        swAutostart = new Switch(this);
+        swAutostart.setChecked(prefs.autostart());
+        cfg.addView(switchRow("Автозапуск при включении", swAutostart));
         cfg.addView(filledButton("Сохранить и перезапустить", new View.OnClickListener() {
             public void onClick(View v) { saveConfig(); }
         }));
+
+        if (tv) cfg.addView(tonalButton("Показать QR для пульта", v -> showPairingCode()));
 
         // ---- Diagnostics card ----
         LinearLayout dg = card(root, "Диагностика");
@@ -188,6 +226,116 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) {}
     }
 
+    @Override protected void onSaveInstanceState(Bundle state) {
+        super.onSaveInstanceState(state);
+        state.putString("brokerCa", caPem);
+        state.putBoolean("brokerTls", swTls.isChecked());
+    }
+
+    private void chooseBrokerCa() {
+        if (Build.VERSION.SDK_INT >= 19 && startCaPicker(Intent.ACTION_OPEN_DOCUMENT)) return;
+        if (!startCaPicker(Intent.ACTION_GET_CONTENT)) {
+            Toast.makeText(this, "На устройстве нет программы выбора файлов", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private boolean startCaPicker(String action) {
+        Intent picker = new Intent(action).setType("*/*").addCategory(Intent.CATEGORY_OPENABLE);
+        try {
+            startActivityForResult(picker, PICK_BROKER_CA);
+            return true;
+        } catch (ActivityNotFoundException unavailable) {
+            return false;
+        }
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent result) {
+        super.onActivityResult(requestCode, resultCode, result);
+        if (requestCode != PICK_BROKER_CA || resultCode != RESULT_OK || result == null
+                || result.getData() == null) return;
+        Uri document = result.getData();
+        new Thread(() -> {
+            try {
+                String certificate = readBrokerCa(document);
+                ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    caPem = certificate;
+                    swTls.setChecked(true);
+                    updateCaStatus();
+                });
+            } catch (IOException | CertificateException | SecurityException invalid) {
+                ui.post(() -> {
+                    if (!isFinishing() && !isDestroyed()) {
+                        Toast.makeText(this, "Выберите файл PEM с сертификатом центра сертификации MQTT",
+                                Toast.LENGTH_LONG).show();
+                    }
+                });
+            }
+        }, "mqtt-ca-import").start();
+    }
+
+    private String readBrokerCa(Uri document) throws IOException, CertificateException {
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (InputStream stream = getContentResolver().openInputStream(document)) {
+            if (stream == null) throw new IOException("certificate file unavailable");
+            byte[] buffer = new byte[4096];
+            int count;
+            while ((count = stream.read(buffer)) != -1) {
+                if (bytes.size() > MAX_CA_BYTES - count) throw new IOException("certificate file too large");
+                bytes.write(buffer, 0, count);
+            }
+        }
+        byte[] content = bytes.toByteArray();
+        String pem = new String(content, "US-ASCII").trim();
+        if (!pem.startsWith("-----BEGIN CERTIFICATE-----")
+                || !pem.endsWith("-----END CERTIFICATE-----") || pem.contains("PRIVATE KEY")) {
+            throw new CertificateException("expected a CA certificate file in PEM format");
+        }
+        Collection<? extends Certificate> certificates = CertificateFactory.getInstance("X.509")
+                .generateCertificates(new ByteArrayInputStream(content));
+        if (certificates.isEmpty() || certificates.size() > 8) throw new CertificateException("CA certificate count");
+        for (Certificate certificate : certificates) {
+            if (!(certificate instanceof X509Certificate)
+                    || ((X509Certificate) certificate).getBasicConstraints() < 0) {
+                throw new CertificateException("expected a CA certificate");
+            }
+            ((X509Certificate) certificate).checkValidity();
+        }
+        return pem;
+    }
+
+    private void updateCaStatus() {
+        caStatus.setText(caPem.isEmpty() ? "Сертификаты MQTT берутся из системы"
+                : "Выбран отдельный сертификат центра сертификации MQTT");
+    }
+
+    private void showPairingCode() {
+        String pairing = TvPairing.uri(prefs.host(), prefs.port(), prefs.tls(), prefs.device());
+        if (pairing == null) {
+            Toast.makeText(this, "Сначала сохраните адрес брокера и идентификатор ТВ", Toast.LENGTH_LONG).show();
+            return;
+        }
+        try {
+            int side = Math.min(540, Math.min(getResources().getDisplayMetrics().widthPixels,
+                    getResources().getDisplayMetrics().heightPixels) / 2);
+            BitMatrix matrix = TvPairing.matrix(pairing, side);
+            int width = matrix.getWidth();
+            int height = matrix.getHeight();
+            int[] pixels = new int[width * height];
+            for (int y = 0; y < height; y++) {
+                for (int x = 0; x < width; x++) pixels[y * width + x] = matrix.get(x, y) ? Color.BLACK : Color.WHITE;
+            }
+            ImageView image = new ImageView(this);
+            image.setImageBitmap(Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888));
+            image.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+            image.setContentDescription("QR для подключения пульта CamOverlay");
+            new AlertDialog.Builder(this).setTitle("Подключить пульт CamOverlay")
+                    .setView(image).setPositiveButton("Закрыть", null).show();
+        } catch (WriterException unavailable) {
+            Toast.makeText(this, "QR для этого адреса недоступен", Toast.LENGTH_LONG).show();
+        }
+    }
+
     private void saveConfig() {
         int port = Prefs.DEF_PORT;
         try { port = Integer.parseInt(edPort.getText().toString().trim()); } catch (Exception ignored) {}
@@ -196,7 +344,7 @@ public class MainActivity extends Activity {
         prefs.save(
                 edHost.getText().toString().trim(), port,
                 edUser.getText().toString().trim(), edPass.getText().toString(),
-                dev, edUrl.getText().toString().trim(), swAutostart.isChecked());
+                dev, edUrl.getText().toString().trim(), swAutostart.isChecked(), swTls.isChecked(), caPem);
         // restart service to pick up new config
         Intent svc = new Intent(this, ControlService.class);
         stopService(svc);
@@ -419,14 +567,14 @@ public class MainActivity extends Activity {
         return btn;
     }
 
-    private View switchRow() {
+    private View switchRow(String title, Switch control) {
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(0, dp(14), 0, dp(2));
 
         TextView label = new TextView(this);
-        label.setText("Автозапуск при включении");
+        label.setText(title);
         label.setTextColor(th.onBg);
         label.setTextSize(fs(15, 19));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -434,8 +582,6 @@ public class MainActivity extends Activity {
         label.setLayoutParams(lp);
         row.addView(label);
 
-        swAutostart = new Switch(this);
-        swAutostart.setChecked(prefs.autostart());
         if (Build.VERSION.SDK_INT >= 21) {
             android.content.res.ColorStateList thumb = new android.content.res.ColorStateList(
                     new int[][]{ new int[]{ android.R.attr.state_checked }, new int[]{} },
@@ -443,10 +589,10 @@ public class MainActivity extends Activity {
             android.content.res.ColorStateList track = new android.content.res.ColorStateList(
                     new int[][]{ new int[]{ android.R.attr.state_checked }, new int[]{} },
                     new int[]{ Theme.blend(th.primary, th.surface, 0.4f), th.outline });
-            swAutostart.setThumbTintList(thumb);
-            swAutostart.setTrackTintList(track);
+            control.setThumbTintList(thumb);
+            control.setTrackTintList(track);
         }
-        row.addView(swAutostart);
+        row.addView(control);
         return row;
     }
 

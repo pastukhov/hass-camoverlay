@@ -19,6 +19,7 @@ import android.widget.TextView;
 final class NoticeOverlay {
   private final Context context;
   private final WindowManager wm;
+  private final SuiteRenderer suite;
   private LinearLayout card;
   private TextView title, body, result;
   private FrameLayout videoContainer;
@@ -26,12 +27,15 @@ final class NoticeOverlay {
   private StreamCell video;
   private int width;
 
-  NoticeOverlay(Context context) {
+  NoticeOverlay(Context context, SuiteRenderer suite) {
     this.context = context;
+    this.suite = suite;
     wm = (WindowManager) context.getSystemService(Context.WINDOW_SERVICE);
   }
 
-  boolean isAvailable() { return OverlayService.canShow(context); }
+  boolean isEnabled() { return suite.notificationsEnabled(); }
+
+  boolean isAvailable() { return isEnabled() && OverlayService.canShow(context); }
 
   boolean render(NoticeTimeline.Window window, boolean newResult) {
     if (!isAvailable()) return false;
@@ -87,6 +91,7 @@ final class NoticeOverlay {
     title = body = result = null;
     image = null;
     videoContainer = null;
+    suite.intercomChanged(false);
   }
 
   private boolean attach() {
@@ -94,6 +99,9 @@ final class NoticeOverlay {
     width = Math.min(dp(344), screenWidth - dp(32));
     if (wm == null || width <= dp(24)) return false;
     card = new LinearLayout(context);
+    card.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+      if (view == card) suite.intercomHeight(bottom - top + dp(16));
+    });
     card.setOrientation(LinearLayout.VERTICAL);
     int pad = dp(12);
     card.setPadding(pad, pad, pad, pad);
@@ -126,6 +134,7 @@ final class NoticeOverlay {
     params.y = dp(16);
     try {
       wm.addView(card, params);
+      suite.intercomChanged(true);
       return true;
     } catch (RuntimeException unavailable) {
       close();

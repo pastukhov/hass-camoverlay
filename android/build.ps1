@@ -20,16 +20,24 @@ $app = $PSScriptRoot
 $out = "$app\build"
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force -Path "$out\classes" | Out-Null
+$zxing = $env:CAMOVERLAY_TV_ZXING_JAR
+if (-not $zxing) {
+    $zxing = "$out\zxing-core-3.3.0.jar"
+    Invoke-WebRequest "https://repo.maven.apache.org/maven2/com/google/zxing/core/3.3.0/core-3.3.0.jar" -OutFile $zxing
+}
+if ((Get-FileHash -Algorithm SHA256 $zxing).Hash -ne "bba7724e02a997cec38213af77133ee8e24b0d5cf5fa7ecbc16a4fa93f11ee0d") {
+    throw "Unexpected ZXing Core 3.3.0 SHA-256"
+}
 
 # 1. compile java
 $src = Get-ChildItem "$app\src" -Recurse -Filter *.java | ForEach-Object { $_.FullName }
-& $javac -encoding UTF-8 --release 8 -classpath $androidJar -d "$out\classes" $src
+& $javac -encoding UTF-8 --release 8 -classpath "$androidJar;$zxing" -d "$out\classes" $src
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 Write-Host "javac OK"
 
 # 2. dex
 $classFiles = Get-ChildItem "$out\classes" -Recurse -Filter *.class | ForEach-Object { $_.FullName }
-& $d8 --min-api 17 --lib $androidJar --output $out $classFiles
+& $d8 --release --min-api 17 --lib $androidJar --output $out $classFiles $zxing
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 Write-Host "d8 OK -> $out\classes.dex"
 
@@ -39,7 +47,7 @@ if ($LASTEXITCODE -ne 0) { throw "aapt2 compile failed" }
 Write-Host "aapt2 compile OK"
 
 # 3b. link manifest + resources into base apk
-& $aapt2 link -o "$out\base.apk" -I $androidJar "$out\res.flata" --manifest "$app\AndroidManifest.xml" --min-sdk-version 17 --target-sdk-version 30
+& $aapt2 link -o "$out\base.apk" -I $androidJar "$out\res.flata" --manifest "$app\AndroidManifest.xml" -A "$app\assets" --min-sdk-version 17 --target-sdk-version 30
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 Write-Host "aapt2 link OK"
 
