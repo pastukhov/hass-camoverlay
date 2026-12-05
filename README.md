@@ -13,7 +13,7 @@ Download the APK for your device from [GitHub Releases](https://github.com/pastu
 | Android TV | [CamOverlay-TV.apk](https://github.com/pastukhov/hass-camoverlay/releases/latest/download/CamOverlay-TV.apk) | 4.2 (API 17) |
 | Android phone | [CamOverlay-Remote.apk](https://github.com/pastukhov/hass-camoverlay/releases/latest/download/CamOverlay-Remote.apk) | 8.0 (API 26) |
 
-Install the APK with Android's package installer. If the TV accepts APKs only from USB, copy the TV APK to a drive and open it from the TV's file manager. To track updates, add `https://github.com/pastukhov/hass-camoverlay` in [Komi Store](https://github.com/komi-store/komi-store) or [Obtainium](https://github.com/ImranR98/Obtainium) and select the APK for your device. In Obtainium, you can filter by `CamOverlay-TV\.apk$` or `CamOverlay-Remote\.apk$`.
+Install the APK with Android's package installer. If the TV accepts APKs only from USB, copy the TV APK to a drive and open it from the TV's file manager. For updates, [open CamOverlay directly in Komi Store](https://komistore.app/app/?repo=pastukhov%2Fhass-camoverlay) and choose the APK for your device. In [Obtainium](https://github.com/ImranR98/Obtainium), add `https://github.com/pastukhov/hass-camoverlay`. In Obtainium, you can filter by `CamOverlay-TV\.apk$` or `CamOverlay-Remote\.apk$`.
 
 Install updates over the existing fork app to keep its settings. The TV uses package `com.local.camoverlay.intercom` and the remote uses `com.local.camoverlay.remote`.
 

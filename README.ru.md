@@ -13,7 +13,7 @@ CamOverlay показывает карточки домофона, снимки 
 | Android TV | [CamOverlay-TV.apk](https://github.com/pastukhov/hass-camoverlay/releases/latest/download/CamOverlay-TV.apk) | 4.2 (API 17) |
 | Android-телефон | [CamOverlay-Remote.apk](https://github.com/pastukhov/hass-camoverlay/releases/latest/download/CamOverlay-Remote.apk) | 8.0 (API 26) |
 
-Откройте APK через системный установщик Android. Если ТВ позволяет устанавливать APK только с флешки, скопируйте на неё ТВ-сборку и откройте её в файловом менеджере телевизора. Чтобы отслеживать обновления, добавьте `https://github.com/pastukhov/hass-camoverlay` в [Komi Store](https://github.com/komi-store/komi-store) или [Obtainium](https://github.com/ImranR98/Obtainium) и выберите нужный APK. В Obtainium можно задать фильтр `CamOverlay-TV\.apk$` или `CamOverlay-Remote\.apk$`.
+Откройте APK через системный установщик Android. Если ТВ позволяет устанавливать APK только с флешки, скопируйте на неё ТВ-сборку и откройте её в файловом менеджере телевизора. Для обновлений [откройте CamOverlay напрямую в Komi Store](https://komistore.app/app/?repo=pastukhov%2Fhass-camoverlay) и выберите нужный APK. В [Obtainium](https://github.com/ImranR98/Obtainium) добавьте `https://github.com/pastukhov/hass-camoverlay`. В Obtainium можно задать фильтр `CamOverlay-TV\.apk$` или `CamOverlay-Remote\.apk$`.
 
 Устанавливайте обновления поверх текущей версии форка, чтобы сохранить настройки. Идентификатор приложения ТВ — `com.local.camoverlay.intercom`, пульта — `com.local.camoverlay.remote`.
 
