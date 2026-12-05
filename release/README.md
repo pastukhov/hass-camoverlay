@@ -14,7 +14,7 @@ Each package keeps its existing signing certificate. Increase its Android `versi
 ## Build and publish
 
 1. After review, push the source to a `release-build/*` branch or a version tag in the fork. The **Build Android APKs** workflow runs both suites and uploads ZIP-aligned unsigned APKs. The workflow runner needs no persistent signing keys.
-2. Check the successful run's repository and full head SHA. Download its build artifact into a new directory. Export both local signing key paths and passwords as documented in [TV build](../android/README.md) and [phone build](../remote/README.md).
+2. Check the successful run's repository and full head SHA. Download that run's artifact ZIP. Compare its SHA-256 with the artifact digest returned by the GitHub Actions API before extracting it into a new directory. Export both local signing key paths and passwords as documented in [TV build](../android/README.md) and [phone build](../remote/README.md).
 3. From the reviewed source, run `release/sign-apks.sh <artifact-dir> <full-reviewed-sha> <new-output-dir>`. The helper checks the source revision, unsigned checksums, package IDs and the two installed certificates before writing the release files. Keep private signing material outside the checkout.
 4. Publish the contents of the resulting directory as versioned release assets on the matching tag. Verify the public asset SHA-256 sums before directing an updater to the release.
 
