@@ -1,0 +1,49 @@
+name: Build Android APKs
+
+on:
+  push:
+    branches:
+      - main
+      - 'release-build/**'
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install Android SDK packages
+        run: sdkmanager 'platforms;android-34' 'build-tools;34.0.0'
+      - name: Test and build APKs for local release signing
+        env:
+          CAMOVERLAY_JSON_JAR: ${{ runner.temp }}/android-json.jar
+        run: |
+          curl --fail --silent --show-error --location \
+            https://repo.maven.apache.org/maven2/com/vaadin/external/google/android-json/0.0.20131108.vaadin1/android-json-0.0.20131108.vaadin1.jar \
+            --output "$CAMOVERLAY_JSON_JAR"
+          printf '%s  %s\n' dfb7bae2f404cfe0b72b4d23944698cb716b7665171812a0a4d0f5926c0fac79 "$CAMOVERLAY_JSON_JAR" | sha256sum --check
+          android/tests/run.sh
+          remote/tests/run.sh
+          android/build.sh --unsigned "$RUNNER_TEMP/camoverlay-apks/CamOverlay-TV-unsigned.apk"
+          remote/build.sh --unsigned "$RUNNER_TEMP/camoverlay-apks/CamOverlay-Remote-unsigned.apk"
+          cd "$RUNNER_TEMP/camoverlay-apks"
+          git -C "$GITHUB_WORKSPACE" rev-parse HEAD > revision.txt
+          sha256sum CamOverlay-*-unsigned.apk > SHA256SUMS
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: camoverlay-apks-${{ github.sha }}
+          path: ${{ runner.temp }}/camoverlay-apks
+          if-no-files-found: error
+          retention-days: 14

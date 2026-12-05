@@ -2,10 +2,21 @@
 set -euo pipefail
 
 app_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+unsigned=false
+if [[ ${1:-} == --unsigned ]]; then
+  unsigned=true
+  shift
+fi
+if (( $# > 1 )); then
+  echo "Usage: $0 [--unsigned] [output.apk]" >&2
+  exit 2
+fi
 output=${1:-"$app_dir/build/camoverlay-intercom.apk"}
-: "${CAMOVERLAY_KEYSTORE:?Set CAMOVERLAY_KEYSTORE to the private signing keystore path}"
-: "${CAMOVERLAY_KS_PASS:?Export CAMOVERLAY_KS_PASS for the signing keystore}"
-export CAMOVERLAY_KS_PASS
+if ! "$unsigned"; then
+  : "${CAMOVERLAY_KEYSTORE:?Set CAMOVERLAY_KEYSTORE to the private signing keystore path}"
+  : "${CAMOVERLAY_KS_PASS:?Export CAMOVERLAY_KS_PASS for the signing keystore}"
+  export CAMOVERLAY_KS_PASS
+fi
 key_alias=${CAMOVERLAY_KEY_ALIAS:-camoverlay-intercom}
 
 sdk_dir=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}
@@ -50,15 +61,19 @@ mapfile -d '' -t classes < <(find "$tmp/classes" -name '*.class' -print0 | LC_AL
   --min-sdk-version 17 --target-sdk-version 30 -o "$tmp/base.apk" "$tmp/resources.zip"
 (cd "$tmp" && "$build_tools/aapt" add base.apk classes.dex >/dev/null)
 "$build_tools/zipalign" -f 4 "$tmp/base.apk" "$tmp/aligned.apk"
-signing=(--ks "$CAMOVERLAY_KEYSTORE" --ks-key-alias "$key_alias" --ks-pass env:CAMOVERLAY_KS_PASS)
-if [[ -n ${CAMOVERLAY_KEY_PASS:-} ]]; then
-  export CAMOVERLAY_KEY_PASS
-  signing+=(--key-pass env:CAMOVERLAY_KEY_PASS)
+result="$tmp/aligned.apk"
+if ! "$unsigned"; then
+  signing=(--ks "$CAMOVERLAY_KEYSTORE" --ks-key-alias "$key_alias" --ks-pass env:CAMOVERLAY_KS_PASS)
+  if [[ -n ${CAMOVERLAY_KEY_PASS:-} ]]; then
+    export CAMOVERLAY_KEY_PASS
+    signing+=(--key-pass env:CAMOVERLAY_KEY_PASS)
+  fi
+  "$build_tools/apksigner" sign "${signing[@]}" --out "$tmp/signed.apk" "$tmp/aligned.apk"
+  "$build_tools/apksigner" verify --print-certs "$tmp/signed.apk"
+  result="$tmp/signed.apk"
 fi
-"$build_tools/apksigner" sign "${signing[@]}" --out "$tmp/signed.apk" "$tmp/aligned.apk"
-"$build_tools/apksigner" verify --print-certs "$tmp/signed.apk"
-"$build_tools/zipalign" -c 4 "$tmp/signed.apk"
-badging=$("$build_tools/aapt" dump badging "$tmp/signed.apk")
+"$build_tools/zipalign" -c 4 "$result"
+badging=$("$build_tools/aapt" dump badging "$result")
 for expected in "package: name='com.local.camoverlay.intercom' " "sdkVersion:'17'" "targetSdkVersion:'30'"; do
   if ! grep -Fq "$expected" <<<"$badging"; then
     printf 'Unexpected APK metadata. Expected %s\n' "$expected" >&2
@@ -66,5 +81,5 @@ for expected in "package: name='com.local.camoverlay.intercom' " "sdkVersion:'17
   fi
 done
 printf '%s\n' "$badging" | grep -E '^(package:|sdkVersion:|targetSdkVersion:)'
-cp -- "$tmp/signed.apk" "$output"
+cp -- "$result" "$output"
 printf 'APK %s\n' "$output"

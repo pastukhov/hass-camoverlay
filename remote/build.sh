@@ -2,9 +2,20 @@
 set -euo pipefail
 
 app_dir=$(cd -- "$(dirname -- "$0")" && pwd)
+unsigned=false
+if [[ ${1:-} == --unsigned ]]; then
+  unsigned=true
+  shift
+fi
+if (( $# > 1 )); then
+  echo "Usage: $0 [--unsigned] [output.apk]" >&2
+  exit 2
+fi
 output=${1:-"$app_dir/build/camoverlay-remote.apk"}
-: "${CAMOVERLAY_REMOTE_KEYSTORE:?Provide a private CamOverlay Remote signing keystore}"
-: "${CAMOVERLAY_REMOTE_KS_PASS:?Export its password for apksigner}"
+if ! "$unsigned"; then
+  : "${CAMOVERLAY_REMOTE_KEYSTORE:?Provide a private CamOverlay Remote signing keystore}"
+  : "${CAMOVERLAY_REMOTE_KS_PASS:?Export its password for apksigner}"
+fi
 key_alias=${CAMOVERLAY_REMOTE_KEY_ALIAS:-camoverlay-remote}
 
 sdk=${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}
@@ -48,20 +59,24 @@ paho_network_provider=META-INF/services/org.eclipse.paho.client.mqttv3.spi.Netwo
     org/eclipse/paho/client/mqttv3/{internal/nls,logging}/*.properties >/dev/null
 )
 "$build_tools/zipalign" -f 4 "$tmp/base.apk" "$tmp/aligned.apk"
-signing=(--ks "$CAMOVERLAY_REMOTE_KEYSTORE" --ks-key-alias "$key_alias" --ks-pass env:CAMOVERLAY_REMOTE_KS_PASS)
-if [[ -n ${CAMOVERLAY_REMOTE_KEY_PASS:-} ]]; then
-  export CAMOVERLAY_REMOTE_KEY_PASS
-  signing+=(--key-pass env:CAMOVERLAY_REMOTE_KEY_PASS)
+result="$tmp/aligned.apk"
+if ! "$unsigned"; then
+  signing=(--ks "$CAMOVERLAY_REMOTE_KEYSTORE" --ks-key-alias "$key_alias" --ks-pass env:CAMOVERLAY_REMOTE_KS_PASS)
+  if [[ -n ${CAMOVERLAY_REMOTE_KEY_PASS:-} ]]; then
+    export CAMOVERLAY_REMOTE_KEY_PASS
+    signing+=(--key-pass env:CAMOVERLAY_REMOTE_KEY_PASS)
+  fi
+  export CAMOVERLAY_REMOTE_KS_PASS
+  "$build_tools/apksigner" sign "${signing[@]}" --out "$tmp/signed.apk" "$tmp/aligned.apk"
+  "$build_tools/apksigner" verify --print-certs "$tmp/signed.apk"
+  result="$tmp/signed.apk"
 fi
-export CAMOVERLAY_REMOTE_KS_PASS
-"$build_tools/apksigner" sign "${signing[@]}" --out "$tmp/signed.apk" "$tmp/aligned.apk"
-"$build_tools/apksigner" verify --print-certs "$tmp/signed.apk"
-"$build_tools/zipalign" -c 4 "$tmp/signed.apk"
-if ! unzip -p "$tmp/signed.apk" "$paho_network_provider" | cmp -s - "$tmp/$paho_network_provider"; then
-  echo 'The signed APK is missing the complete Paho network provider list.' >&2
+"$build_tools/zipalign" -c 4 "$result"
+if ! unzip -p "$result" "$paho_network_provider" | cmp -s - "$tmp/$paho_network_provider"; then
+  echo 'The APK is missing the complete Paho network provider list.' >&2
   exit 1
 fi
-badging=$("$build_tools/aapt" dump badging "$tmp/signed.apk")
+badging=$("$build_tools/aapt" dump badging "$result")
 for expected in "package: name='com.local.camoverlay.remote' " "sdkVersion:'26'" "targetSdkVersion:'34'"; do
   if ! grep -Fq "$expected" <<<"$badging"; then
     printf 'Unexpected APK metadata. Expected %s\n' "$expected" >&2
@@ -69,5 +84,5 @@ for expected in "package: name='com.local.camoverlay.remote' " "sdkVersion:'26'"
   fi
 done
 printf '%s\n' "$badging" | grep -E '^(package:|sdkVersion:|targetSdkVersion:)'
-cp -- "$tmp/signed.apk" "$output"
+cp -- "$result" "$output"
 printf 'APK %s\n' "$output"

@@ -1,5 +1,7 @@
 <div align="center">
 
+[CamOverlay fork Android releases and verification](release/README.md)
+
 # 📺 CamOverlay
 
 **Show any WebRTC/RTSP/MJPEG camera on your Android TV or phone — fullscreen or as a floating picture-in-picture window — driven entirely from Home Assistant over MQTT.**
